@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Stellarium AR — Standalone Sky View</title>
+    
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet" />
+
+    <!-- Application Styles -->
+    <link rel="stylesheet" href="src/styles/main.css" />
+    <link rel="stylesheet" href="src/styles/ar-mode.css" />
+    <link rel="stylesheet" href="src/styles/ar-time.css" />
+
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #020618;
+        color: #f8fafc;
+        font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      }
+      
+      .ar-standalone-header {
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        right: 12px;
+        z-index: 6000;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        pointer-events: none;
+      }
+
+      .ar-standalone-header > * {
+        pointer-events: auto;
+      }
+
+      .btn-back-main {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(0, 212, 255, 0.3);
+        color: #f8fafc;
+        padding: 8px 14px;
+        border-radius: 20px;
+        font-size: 0.82rem;
+        font-weight: 600;
+        text-decoration: none;
+        backdrop-filter: blur(12px);
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+        transition: all 0.25s ease;
+      }
+
+      .btn-back-main:hover {
+        background: rgba(0, 212, 255, 0.2);
+        border-color: #00d4ff;
+        color: #fff;
+        transform: translateX(-2px);
+      }
+
+      .ar-location-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(15, 23, 42, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        padding: 6px 12px;
+        border-radius: 20px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        backdrop-filter: blur(12px);
+        color: #e2e8f0;
+      }
+
+      .ar-location-coords {
+        font-size: 0.7rem;
+        color: #94a3b8;
+        font-weight: 400;
+      }
+
+      .ar-overlay {
+        display: block !important;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Top Header -->
+    <div class="ar-standalone-header">
+      <a href="index.html" class="btn-back-main" id="ar-back-btn">
+        <span>←</span> Back to StarGaze
+      </a>
+      <div class="ar-location-tag">
+        <span id="ar-loc-icon">📍</span>
+        <span id="ar-loc-name">Locating...</span>
+        <span class="ar-location-coords" id="ar-loc-coords"></span>
+      </div>
+    </div>
+
+    <!-- AR Mode Container -->
+    <div id="ar-overlay" class="ar-overlay">
+      <video id="ar-video" autoplay playsinline muted></video>
+      <div
+        id="ar-dark-backdrop"
+        style="position: absolute; inset: 0; background: #020618; pointer-events: none; opacity: 0; z-index: 1"
+      ></div>
+      <canvas id="ar-sky" class="ar-sky-container"></canvas>
+
+      <div class="ar-hud">
+        <!-- Center compass rose -->
+        <div class="ar-compass" id="ar-compass-ring">
+          <div class="ar-compass-face">
+            <div class="ar-compass-tick" style="transform: rotate(0deg)"><span>N</span></div>
+            <div class="ar-compass-tick" style="transform: rotate(30deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(60deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(90deg)"><span>E</span></div>
+            <div class="ar-compass-tick" style="transform: rotate(120deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(150deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(180deg)"><span>S</span></div>
+            <div class="ar-compass-tick" style="transform: rotate(210deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(240deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(270deg)"><span>W</span></div>
+            <div class="ar-compass-tick" style="transform: rotate(300deg)"></div>
+            <div class="ar-compass-tick" style="transform: rotate(330deg)"></div>
+          </div>
+          <div class="ar-compass-needle"></div>
+        </div>
+
+        <!-- Center crosshair -->
+        <div class="ar-crosshair">➕</div>
+
+        <!-- Camera lens indicator -->
+        <div class="ar-lens-indicator" id="ar-lens-indicator">
+          <div class="ar-lens-ring" id="ar-lens-ring"></div>
+          <div class="ar-lens-info">
+            <span class="ar-lens-mm" id="ar-lens-mm">50mm</span>
+            <span class="ar-lens-label" id="ar-lens-label">NORMAL</span>
+            <span class="ar-lens-fov" id="ar-lens-fov">f/40°</span>
+          </div>
+        </div>
+
+        <!-- Controls: sliders + toggles -->
+        <div class="ar-controls" id="ar-controls">
+          <button class="ar-controls-toggle" id="ar-controls-toggle" title="Hide controls">▲</button>
+          
+          <!-- Sky opacity -->
+          <div class="ar-slider-row">
+            <label>Sky</label>
+            <input type="range" id="ar-opacity" min="5" max="100" value="92" />
+            <span class="ar-ctrl-val" id="ar-opacity-val">92%</span>
+          </div>
+          
+          <!-- Sky brightness boost -->
+          <div class="ar-slider-row">
+            <label>Glow</label>
+            <input type="range" id="ar-brightness" min="100" max="400" value="150" />
+            <span class="ar-ctrl-val" id="ar-brightness-val">1.5×</span>
+          </div>
+
+          <!-- Time/Date panel -->
+          <div class="ar-time-panel">
+            <div class="sky-stel-row" style="gap: 0; font-size: 11px">
+              <div class="sky-col" style="min-width: 24px">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-yr-up">▲</button>
+                <span id="ar-yr" class="sky-col-val" style="font-size: 10px; min-width: 24px">2026</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-yr-down">▼</button>
+              </div>
+              <span class="sky-dash" style="font-size: 9px">-</span>
+              <div class="sky-col">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-mo-up">▲</button>
+                <span id="ar-mo" class="sky-col-val">--</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-mo-down">▼</button>
+              </div>
+              <span class="sky-dash" style="font-size: 9px">-</span>
+              <div class="sky-col">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-dy-up">▲</button>
+                <span id="ar-dy" class="sky-col-val">--</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-dy-down">▼</button>
+              </div>
+              <span
+                id="ar-dow"
+                class="sky-col-val"
+                style="min-width: 28px; font-weight: 600; color: #00d4ff; font-size: 9px"
+                >---</span
+              >
+              <div class="sky-col">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-h-up">▲</button>
+                <span id="ar-h" class="sky-col-val">--</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-h-down">▼</button>
+              </div>
+              <span class="sky-colon" style="font-size: 10px">:</span>
+              <div class="sky-col">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-m-up">▲</button>
+                <span id="ar-m" class="sky-col-val">--</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-m-down">▼</button>
+              </div>
+              <span class="sky-colon" style="font-size: 10px">:</span>
+              <div class="sky-col">
+                <button class="sky-adj-btn ar-adj-btn" id="ar-s-up">▲</button>
+                <span id="ar-s" class="sky-col-val">--</span>
+                <button class="sky-adj-btn ar-adj-btn" id="ar-s-down">▼</button>
+              </div>
+            </div>
+
+            <!-- Moonlight slider -->
+            <div style="display: flex; align-items: center; gap: 4px; padding: 2px 0">
+              <span>☀</span>
+              <div style="position: relative; flex: 1; display: flex; align-items: center">
+                <span class="sky-moon-marker" id="ar-moon-rise-marker" title="Moon rise">🌙↑</span>
+                <span
+                  style="
+                    position: absolute;
+                    left: 50%;
+                    top: 50%;
+                    transform: translate(-50%, -50%);
+                    width: 1px;
+                    height: 14px;
+                    background: rgba(255, 255, 255, 0.4);
+                    pointer-events: none;
+                    z-index: 1;
+                  "
+                  title="Midnight"
+                ></span>
+                <input
+                  type="range"
+                  id="ar-daylight"
+                  min="0"
+                  max="1439"
+                  value="720"
+                  step="1"
+                  style="
+                    flex: 1;
+                    height: 6px;
+                    -webkit-appearance: none;
+                    background: linear-gradient(
+                      90deg,
+                      #87ceeb 0%,
+                      #87ceeb 22%,
+                      #f90 22%,
+                      #f90 28%,
+                      #0d1428 28%,
+                      #0d1428 72%,
+                      #f90 72%,
+                      #f90 78%,
+                      #87ceeb 78%,
+                      #87ceeb 100%
+                    );
+                    border-radius: 3px;
+                    outline: none;
+                  "
+                />
+                <span class="sky-moon-marker" id="ar-moon-set-marker" title="Moon set">🌙↓</span>
+              </div>
+              <span>☀</span>
+            </div>
+            <div style="text-align: center; font-size: 8px; color: #556; padding: 0 0 2px" id="ar-moon-subtitle">
+              --
+            </div>
+          </div>
+
+          <!-- Toggles -->
+          <div class="ar-toggle-row">
+            <button id="ar-btn-atmo" class="ar-toggle-btn" title="Atmosphere: blue sky glow">🌅</button>
+            <button id="ar-btn-ground" class="ar-toggle-btn active" title="Ground & landscape">⛰️</button>
+            <button id="ar-btn-grid" class="ar-toggle-btn" title="Grid lines: RA/Dec & Az/Alt">📐</button>
+            <button id="ar-btn-mask" class="ar-toggle-btn" title="Horizon mask: hide stars below ground line">
+              🌓
+            </button>
+          </div>
+
+          <!-- Bortle badge -->
+          <div class="ar-bortle-row" style="display: flex; align-items: center; gap: 6px; margin: 2px 0">
+            <span
+              id="ar-bortle-display"
+              class="ar-bortle-badge"
+              style="
+                background: rgba(0, 255, 136, 0.12);
+                color: #0f0;
+                border-radius: 3px;
+                padding: 1px 6px;
+                font-size: 10px;
+              "
+              >Bortle: --</span
+            >
+          </div>
+        </div>
+
+        <!-- Action buttons -->
+        <button class="ar-close-btn" id="ar-close-btn" title="Close AR">✕</button>
+        <button class="ar-calibrate-btn" id="ar-calibrate-btn" title="Calibrate heading">🧭</button>
+        <button class="ar-capture-btn" id="ar-capture-btn" title="Capture sky photo">📸</button>
+        <button class="ar-cam-settings-btn" id="ar-cam-settings-btn" title="Camera: exposure, ISO, WB, zoom">⚙</button>
+
+        <!-- Camera settings panel -->
+        <div class="ar-cam-panel hidden" id="ar-cam-panel">
+          <div class="ar-cam-panel-bg"></div>
+          <div class="ar-cam-card">
+            <div class="ar-cam-title">📷 Camera Settings</div>
+            <div class="ar-cam-row">
+              <span>🔆 Exposure</span>
+              <input type="range" id="ar-exp" min="-6" max="6" value="0" step="0.5" />
+              <span class="ar-cam-val" id="ar-exp-val">0</span>
+            </div>
+            <div class="ar-cam-row">
+              <span>🌡️ ISO</span>
+              <input type="range" id="ar-iso" min="50" max="3200" value="0" step="50" />
+              <span class="ar-cam-val" id="ar-iso-val">Auto</span>
+            </div>
+            <div class="ar-cam-row">
+              <span>🎨 WB</span>
+              <input type="range" id="ar-wb" min="2800" max="7500" value="0" step="100" />
+              <span class="ar-cam-val" id="ar-wb-val">Auto</span>
+            </div>
+            <div class="ar-cam-row">
+              <span>🔍 Zoom</span>
+              <input type="range" id="ar-zoom" min="1" max="8" value="1" step="0.1" />
+              <span class="ar-cam-val" id="ar-zoom-val">1×</span>
+            </div>
+            <div class="ar-cam-actions">
+              <button id="ar-flip-cam">🔄 Flip Camera</button>
+              <button id="ar-cam-close">Close</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bortle dark sky overlay -->
+        <button class="ar-bortle-btn" id="ar-bortle-btn" title="Measure sky darkness (Bortle)">🌑</button>
+        <div class="ar-bortle-overlay hidden" id="ar-bortle-overlay">
+          <div class="ar-bortle-overlay-bg"></div>
+          <div class="ar-bortle-card">
+            <div class="ar-bortle-title">🌌 Estimate Sky Darkness</div>
+            <p class="ar-bortle-hint" id="ar-bortle-hint">
+              Point your camera at a clear patch of sky (no clouds, no streetlights). Then tap Measure.
+            </p>
+            <div class="ar-bortle-result" id="ar-bortle-result">
+              <span class="ar-bortle-class" id="ar-bortle-class">B4</span>
+              <span class="ar-bortle-label" id="ar-bortle-label">Rural sky</span>
+            </div>
+            <div class="ar-bortle-sample" id="ar-bortle-sample"></div>
+            <div class="ar-bortle-actions">
+              <button class="ar-bortle-measure" id="ar-bortle-measure">📸 Measure</button>
+              <button class="ar-bortle-close" id="ar-bortle-close">Close</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="ar-debug" style="position: absolute; bottom: 8px; left: 8px; font-size: 10px; color: rgba(255,255,255,0.7); z-index: 10; pointer-events: none;"></div>
+      </div>
+    </div>
+
+    <!-- Script Entry Point -->
+    <script type="module" src="src/ar-app.js"></script>
+  </body>
+</html>

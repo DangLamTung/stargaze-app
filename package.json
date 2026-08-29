@@ -1,8 +1,8 @@
 {
-  "name": "stargaze",
+  "name": "stellarium-ar",
   "version": "1.0.0",
   "private": true,
-  "description": "StarGaze — Stargazing & Sightseeing Planner",
+  "description": "Stellarium AR — Stargazing & Sky View Planner",
   "scripts": {
     "lint": "eslint 'src/**/*.js'",
     "lint:fix": "eslint 'src/**/*.js' --fix",

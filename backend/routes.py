@@ -264,10 +264,21 @@ def _tide_search(self):
         self._json(500, {"error": str(e)})
 
 
+def _ar_redirect(self):
+    query = ""
+    if "?" in self.path:
+        query = self.path[self.path.index("?"):]
+    self.send_response(302)
+    self.send_header("Location", "/ar.html" + query)
+    self.send_header("Access-Control-Allow-Origin", "*")
+    self.end_headers()
+
+
 # ─── Route table ───
 # Format: (path_prefix, handler_function, methods)
 # path_prefix matches if self.path starts with it
 ROUTES = [
+    ("/ar",                     _ar_redirect,       ["GET"]),
     ("/api/health",             _health,            ["GET"]),
     ("/api/geocode",            _geocode,           ["GET"]),
     ("/api/reverse-geocode",    _reverse_geocode,   ["GET"]),
@@ -299,6 +310,10 @@ ROUTES = [
 def find_route(path, method):
     """Find matching route handler for path+method. Returns handler or None."""
     for prefix, handler, methods in ROUTES:
-        if path.startswith(prefix) and method in methods:
-            return handler
+        if method in methods:
+            if prefix == "/ar":
+                if path == "/ar" or path.startswith("/ar?") or path.startswith("/ar/"):
+                    return handler
+            elif path.startswith(prefix):
+                return handler
     return None

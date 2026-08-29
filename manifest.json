@@ -1,6 +1,6 @@
 {
-  "name": "StarGaze",
-  "short_name": "StarGaze",
+  "name": "Stellarium AR",
+  "short_name": "Stellarium AR",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#020618",

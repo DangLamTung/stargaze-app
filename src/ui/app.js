@@ -813,52 +813,29 @@ function init() {
     $('map-layers-control')?.classList.toggle('collapsed');
   });
 
-  // AR Mode
+  // AR Mode — Launch standalone AR web app
   $('ar-btn')?.addEventListener('click', async () => {
-    if (!state.location) {
-      // Try geolocation first
+    let lat = state.location?.latitude;
+    let lon = state.location?.longitude;
+    let name = state.location ? formatLocationName(state.location) : '';
+    let bortle = state.bortleClass || 4;
+
+    if (!lat || !lon) {
       try {
         const pos = await new Promise((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, { timeout: 5000, enableHighAccuracy: true });
         });
-        const lat = pos.coords.latitude,
-          lon = pos.coords.longitude;
-        state.location = {
-          latitude: lat,
-          longitude: lon,
-          name: lat.toFixed(4) + ', ' + lon.toFixed(4),
-          countryCode: '',
-        };
-        selectLocation(state.location);
+        lat = pos.coords.latitude;
+        lon = pos.coords.longitude;
+        name = 'Your Location';
       } catch (e) {
-        alert('Please tap \uD83D\uDCCD My Location first, or search for a city first.');
+        showToast('Please search for a location first to launch AR mode.', 'warning');
         return;
       }
     }
-    const ar = await import('./ar-mode.js');
-    if (ar.isARActive()) {
-      ar.stopARMode();
-    } else {
-      // AR heading updates the map via event emitter
-      import('./ar-mode.js').then(() => {
-        import('../core/events.js').then(({ on }) => {
-          on('bearing:update', ({ heading, lat, lon }) => {
-            updateViewingBearing(lat, lon, heading);
-            import('./sky-map.js').then(m => m.setSkyBearing(heading));
-            const slider = $('bearing-slider');
-            if (slider) slider.value = Math.round(heading);
-          });
-        });
-      });
-      ar.startARMode(state.location.latitude, state.location.longitude, err => {
-        if (err) showToast(`AR: ${err}`, 'error');
-      });
-    }
-  });
 
-  $('ar-close-btn')?.addEventListener('click', async () => {
-    const ar = await import('./ar-mode.js');
-    ar.stopARMode();
+    const arUrl = `ar.html?lat=${lat}&lon=${lon}&name=${encodeURIComponent(name)}&bortle=${bortle}`;
+    window.location.href = arUrl;
   });
 
   // Viewing bearing rotation slider

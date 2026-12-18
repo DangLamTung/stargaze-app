@@ -42,7 +42,8 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 </p>
 
 ### 🌊 Tide & Sea
-- Tide predictions from Open-Meteo Marine (`sea_level_height_msl`, Copernicus model)
+- Tide predictions from [TidesAtlas](https://tidesatlas.com/) when `TIDESATLAS_API_KEY` is set (calibrated stations within 50 km, otherwise the FES2022 model at the exact point), cached per place per day
+- Otherwise Open-Meteo Marine (`sea_level_height_msl`, Copernicus model), read at the chosen spot when it is on the coast
 - Fallback to tide-forecast.com / cau-ca.com tables, then a clearly-labelled estimate
 - Accurate high/low times with parabolic refinement; chart and table share one datum
 - Interactive 24h tide chart with drag-to-pan
@@ -82,4 +83,10 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 
 ```bash
 flyctl deploy
+```
+
+Optional: enable TidesAtlas tides (the key stays on the server)
+
+```bash
+flyctl secrets set TIDESATLAS_API_KEY=your_key
 ```

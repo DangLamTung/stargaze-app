@@ -175,7 +175,28 @@ export async function renderTidePanel(lat, lon) {
     if (src) {
       let sourceName;
       if (data.usingConstants) sourceName = 'Published harmonic constants (VN Marine Center)';
-      else if (data.source === 'open-meteo')
+      else if (data.source === 'tidesatlas') {
+        const where =
+          data.dataSource === 'ticon' && data.providerStation
+            ? 'station ' +
+              data.providerStation +
+              (data.providerStationDistance ? ' (' + data.providerStationDistance + 'km)' : '')
+            : data.dataSource === 'fes2022'
+              ? 'FES2022 model' + (data.atSpot ? ' at this spot' : '')
+              : '';
+        // TidesAtlas asks for a credit and a link back to tidesatlas.com.
+        src.textContent = 'Source: ';
+        const a = document.createElement('a');
+        a.href = 'https://tidesatlas.com/';
+        a.target = '_blank';
+        a.rel = 'noopener';
+        a.textContent = 'TidesAtlas';
+        a.style.color = 'inherit';
+        src.appendChild(a);
+        src.appendChild(
+          document.createTextNode((where ? ' · ' + where : '') + ' · heights above lowest astronomical tide'),
+        );
+      } else if (data.source === 'open-meteo')
         sourceName =
           'Open-Meteo Marine model' +
           (data.atSpot ? ' at this spot' : '') +
@@ -185,7 +206,7 @@ export async function renderTidePanel(lat, lon) {
       else if (data.source && data.source.indexOf('harmonic') === 0)
         sourceName = 'Estimate from Moon and Sun positions · times approximate';
       else sourceName = data.source || 'Unknown';
-      src.textContent = 'Source: ' + sourceName;
+      if (sourceName) src.textContent = 'Source: ' + sourceName;
     }
     if (stn)
       stn.textContent = data.stationName

@@ -14,6 +14,35 @@ let _chartLat = 0,
   _chartLon = 0,
   _chartTides = [];
 
+// Latest render wins: a slow answer for an earlier place must not overwrite a newer one.
+let _renderId = 0;
+// The 4-day curve is fetched once per place/station and reused for every redraw
+// (it used to be downloaded again after each drag of the chart).
+const CURVE_TTL_MS = 10 * 60 * 1000;
+const _curve = { key: '', at: 0, promise: null, points: null };
+let _resizeObserver = null;
+let _drawQueued = false;
+
+const esc = v =>
+  String(v ?? '').replace(
+    /[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  );
+
+function loadCurve(lat, lon, station) {
+  const key = (+lat).toFixed(3) + ',' + (+lon).toFixed(3) + '|' + (station || '');
+  if (_curve.key === key && _curve.promise && Date.now() - _curve.at < CURVE_TTL_MS) return _curve.promise;
+  _curve.key = key;
+  _curve.at = Date.now();
+  _curve.points = null;
+  const promise = getTideCurve(lat, lon, new Date(), 4, station).then(points => {
+    if (_curve.promise === promise) _curve.points = points;
+    return points;
+  });
+  _curve.promise = promise;
+  return promise;
+}
+
 export function init(stateRef) {
   _state = stateRef;
   initTideSearch();
@@ -61,9 +90,9 @@ function initTideSearch() {
           dropdown.innerHTML = results
             .map(r => {
               const sub = [r.admin1, r.country].filter(Boolean).join(', ');
-              return `<div class="tide-search-item" data-lat="${r.latitude}" data-lon="${r.longitude}" data-name="${r.name}">
-              <span class="tide-search-name">${r.name}${r.coastal ? ' 🏖️' : ''}</span>
-              <span class="tide-search-sub">${sub}${r.stationName ? ' · ' + r.stationName : ''}</span></div>`;
+              return `<div class="tide-search-item" data-lat="${esc(r.latitude)}" data-lon="${esc(r.longitude)}" data-name="${esc(r.name)}">
+              <span class="tide-search-name">${esc(r.name)}${r.coastal ? ' 🏖️' : ''}</span>
+              <span class="tide-search-sub">${esc(sub)}${r.stationName ? ' · ' + esc(r.stationName) : ''}</span></div>`;
             })
             .join('');
           dropdown.style.display = 'block';
@@ -108,8 +137,13 @@ export async function renderTidePanel(lat, lon) {
   const sel = document.getElementById('tide-station-select');
   if (!sec || !tbl) return;
 
+  const renderId = ++_renderId;
+  const station = _state.tideStation;
   try {
-    const data = await getTideExtremes(lat, lon, new Date(), 3, _state.tideStation);
+    // Start the chart curve download alongside the high/low table instead of after it.
+    loadCurve(lat, lon, station).catch(() => {});
+    const data = await getTideExtremes(lat, lon, new Date(), 3, station);
+    if (renderId !== _renderId) return; // a newer place was picked meanwhile
     if (!data.tides?.length) {
       sec.style.display = 'none';
       return;
@@ -117,8 +151,8 @@ export async function renderTidePanel(lat, lon) {
     sec.style.display = '';
 
     _setChartParams(lat, lon, data.tides);
-    drawTideChart(lat, lon, data.tides);
     setupTideChartDrag();
+    drawTideChart();
     updateTideStatus(data.tides);
 
     tbl.innerHTML = data.tides
@@ -143,11 +177,13 @@ export async function renderTidePanel(lat, lon) {
       else sourceName = data.source || 'Unknown';
       src.textContent = 'Source: ' + sourceName;
     }
-    if (stn && data.stationName)
-      stn.textContent = '· ' + data.stationName + (data.stationDistance ? ' (' + data.stationDistance + 'km)' : '');
+    if (stn)
+      stn.textContent = data.stationName
+        ? '· ' + data.stationName + (data.stationDistance ? ' (' + data.stationDistance + 'km)' : '')
+        : '';
     if (sel && data.stationName && !_state.tideStation) sel.value = data.stationName;
   } catch (e) {
-    sec.style.display = 'none';
+    if (renderId === _renderId) sec.style.display = 'none';
   }
 }
 
@@ -252,31 +288,61 @@ function updateTideStatus(tides) {
 
 // ─── Tide Chart (interactive, 24h view with drag-to-pan) ───
 
-function drawTideChart(lat, lon, tides) {
+/** Redraw the tide chart from the cached curve (fetches it once if needed). */
+function drawTideChart() {
   const canvas = document.getElementById('tide-chart-canvas');
   if (!canvas) return;
   const wrap = canvas.parentElement;
-  if (!wrap || wrap.offsetWidth === 0 || wrap.offsetHeight === 0) {
-    setTimeout(() => drawTideChart(lat, lon, tides), 100);
+  if (!wrap) return;
+  watchChartSize(wrap);
+  // Hidden or collapsed panel: the size observer redraws once it has a size.
+  // (This used to retry every 100 ms forever, one loop per location change.)
+  if (wrap.offsetWidth === 0 || wrap.offsetHeight === 0) return;
+
+  if (_curve.points) {
+    paintChart(canvas, wrap, _curve.points);
     return;
   }
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = wrap.offsetWidth * dpr;
-  canvas.height = wrap.offsetHeight * dpr;
-  canvas.style.width = wrap.offsetWidth + 'px';
-  canvas.style.height = wrap.offsetHeight + 'px';
-  const ctx = canvas.getContext('2d');
-
-  getTideCurve(lat, lon, new Date(), 4, _state.tideStation).then(allPoints => {
-    if (!allPoints || allPoints.length < 2) return;
-    const cw = canvas.width / dpr,
-      ch = canvas.height / dpr;
-    if (cw === 0 || ch === 0) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, cw, ch);
-    _drawChartOnCanvas(ctx, cw, ch, allPoints, tides);
+  const lat = _chartLat,
+    lon = _chartLon;
+  loadCurve(lat, lon, _state.tideStation).then(points => {
+    if (lat !== _chartLat || lon !== _chartLon) return;
+    paintChart(canvas, wrap, points);
   });
+}
+
+function paintChart(canvas, wrap, allPoints) {
+  if (!allPoints || allPoints.length < 2) return;
+  const cw = wrap.offsetWidth,
+    ch = wrap.offsetHeight;
+  if (cw === 0 || ch === 0) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+    canvas.style.width = cw + 'px';
+    canvas.style.height = ch + 'px';
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  _drawChartOnCanvas(ctx, cw, ch, allPoints, _chartTides);
+}
+
+function queueDraw() {
+  if (_drawQueued) return;
+  _drawQueued = true;
+  requestAnimationFrame(() => {
+    _drawQueued = false;
+    drawTideChart();
+  });
+}
+
+function watchChartSize(wrap) {
+  if (_resizeObserver || typeof ResizeObserver === 'undefined') return;
+  _resizeObserver = new ResizeObserver(() => {
+    if (_chartTides.length) queueDraw();
+  });
+  _resizeObserver.observe(wrap);
 }
 
 function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
@@ -320,7 +386,7 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
 
   // Grid + Y labels
   ctx.fillStyle = '#64748b';
-  ctx.font = '10px Outfit, sans-serif';
+  ctx.font = '10px Inter, sans-serif';
   ctx.textAlign = 'right';
   for (let g = 0; g <= 4; g++) {
     const val = minH + (g / 4) * (maxH - minH),
@@ -337,13 +403,13 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
   // X-axis labels
   ctx.textAlign = 'center';
   ctx.fillStyle = '#64748b';
-  ctx.font = '9px Outfit, sans-serif';
+  ctx.font = '9px Inter, sans-serif';
   for (let h = 0; h <= 24; h += 3) {
     const ht = new Date(winStart.getTime() + h * 3600000);
     ctx.fillText(ht.getHours() + 'h', x(ht), H - pad.bottom + 14);
   }
   ctx.fillStyle = '#94a3b8';
-  ctx.font = 'bold 10px Outfit, sans-serif';
+  ctx.font = 'bold 10px Inter, sans-serif';
   ctx.fillText(
     winStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }),
     pad.left + pw / 2,
@@ -394,7 +460,7 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
       ctx.stroke();
       const lbl = ('0' + tt.getHours()).slice(-2) + ':' + ('0' + tt.getMinutes()).slice(-2) + ' ' + t.height + 'm';
       ctx.fillStyle = isHigh ? '#7dd3fc' : '#fb923c';
-      ctx.font = 'bold 9px Outfit, sans-serif';
+      ctx.font = 'bold 9px Inter, sans-serif';
       ctx.fillText(lbl, mx, isHigh ? my - 12 : my + 16);
     });
     ctx.textAlign = 'start';
@@ -402,9 +468,11 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
 
   // Sunrise/sunset
   try {
-    const sr = _state.weatherData?.daily?.sunrise?.[0],
-      ss = _state.weatherData?.daily?.sunset?.[0];
-    [sr, ss].forEach((tm, idx) => {
+    const daily = _state.weatherData?.daily || {};
+    const marks = [];
+    (daily.sunrise || []).forEach(tm => marks.push([tm, 0]));
+    (daily.sunset || []).forEach(tm => marks.push([tm, 1]));
+    marks.forEach(([tm, idx]) => {
       if (!tm) return;
       const d = new Date(tm);
       if (d < winStart || d > winEnd) return;
@@ -438,13 +506,13 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.fillStyle = '#fff';
-    ctx.font = 'bold 9px Outfit, sans-serif';
+    ctx.font = 'bold 9px Inter, sans-serif';
     ctx.fillText('NOW', nx + 2, pad.top + 10);
   }
 
   // Legend
   const lx = W - pad.right - 8;
-  ctx.font = '9px Outfit, sans-serif';
+  ctx.font = '9px Inter, sans-serif';
   ctx.fillStyle = '#38bdf8';
   ctx.fillText('● High', lx - 50, pad.top + 10);
   ctx.fillStyle = '#f97316';
@@ -475,7 +543,8 @@ function setupTideChartDrag() {
   if (!canvas) return;
   _chartState.offsetDays = 0;
   canvas.style.cursor = 'grab';
-  const redraw = () => drawTideChart(_chartLat, _chartLon, _chartTides);
+  canvas.style.touchAction = 'pan-y';
+  const redraw = queueDraw;
 
   canvas.onmousedown = e => {
     _chartState.dragging = true;
@@ -485,6 +554,7 @@ function setupTideChartDrag() {
   canvas.onmousemove = e => {
     if (!_chartState.dragging) return;
     _chartState.offsetDays = _chartState.dragStartOffset - (e.clientX - _chartState.dragStartX) / canvas.clientWidth;
+    redraw();
   };
   canvas.onmouseup = () => {
     _chartState.dragging = false;
@@ -505,6 +575,7 @@ function setupTideChartDrag() {
     if (!_chartState.dragging) return;
     _chartState.offsetDays =
       _chartState.dragStartOffset - (e.touches[0].clientX - _chartState.dragStartX) / canvas.clientWidth;
+    redraw();
   };
   canvas.ontouchend = () => {
     _chartState.dragging = false;

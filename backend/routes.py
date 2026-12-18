@@ -122,8 +122,11 @@ def _tide_curve(self):
     try:
         data = handle_api_tide_curve(self.path)
         self._json(200, data)
+    except ValueError:
+        self._json(400, {"error": "Invalid parameters"})
     except Exception as e:
-        self._json(500, {"error": str(e)})
+        print(f"tide-curve error: {e}")
+        self._json(500, {"error": "Tide curve unavailable"})
 
 
 def _accuweather(self):

@@ -13,7 +13,7 @@ from PIL import Image
 
 from .bortle import get_bortle_class, bortle_to_sqm
 from .tasks import send_email_alert
-from .utils import geonames_cities, haversine, tile_cache
+from .utils import BoundedCache, geonames_cities, haversine, tile_cache
 
 
 def handle_api_bortle_logic(lat, lon):
@@ -979,14 +979,14 @@ VN_TIDE_STATIONS = [
 ]
 
 # Cache for scraped tide data: {url: (timestamp, tides_list)}
-_tf_cache = {}
+_tf_cache = BoundedCache(64)
 
 # ─── Primary tide source: Open-Meteo Marine (Copernicus sea-level model) ───
 # Hourly `sea_level_height_msl` gives a real, globally gridded tidal signal
 # (no API key). It replaces both the unreliable scraping of tide tables and the
 # fake "harmonic" estimate that used to power /api/tide.
 OM_MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
-_om_tide_cache = {}  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
+_om_tide_cache = BoundedCache(256)  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
 _om_tide_ttl = 1800  # 30 min
 
 
@@ -1246,7 +1246,7 @@ def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_r
 def _get_tf_station(station_name=None):
     """Look up a tide-forecast station by name. Returns TF_STATIONS entry or None."""
     if not station_name:
-        return None
+        return None, None
     # Try exact match first, then partial match
     if station_name in TF_STATIONS:
         return station_name, TF_STATIONS[station_name]
@@ -1434,7 +1434,11 @@ def _scrape_cauca_tide(station_name):
             # Compute actual date from day-of-year
             try:
                 d = dt_mod.datetime(current_year, 1, 1) + dt_mod.timedelta(days=day_of_year - 1)
-            except:
+                # Late December pages list early-January days (day 1, 2, ...):
+                # those belong to next year, not to January of this year.
+                if (now_dt - d).days > 180:
+                    d = dt_mod.datetime(current_year + 1, 1, 1) + dt_mod.timedelta(days=day_of_year - 1)
+            except (ValueError, OverflowError):
                 d = now_dt + dt_mod.timedelta(days=day_i)
         else:
             d = now_dt + dt_mod.timedelta(days=day_i)

@@ -204,11 +204,34 @@ def handle_api_satellite_cloud_logic(lat, lon):
         return {"error": f"Satellite analysis failed: {e}"}
 
 
+# Satellite images refresh every ~10 min, but every page load (and every
+# favourite check) used to download them again. Cache bytes per image URL.
+_SAT_IMAGE_TTL = 600
+_SAT_TIMES_TTL = 300
+_sat_cache = {}  # key -> (fetched_at, value)
+
+
+def _sat_cached(key, ttl, loader):
+    now = time.time()
+    hit = _sat_cache.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    value = loader()
+    if value is not None:
+        if len(_sat_cache) > 256:
+            _sat_cache.clear()
+        _sat_cache[key] = (now, value)
+    return value
+
+
 def _fetch_himawari_tile(lat, lon, ssl_ctx):
     """Fetch a Himawari-8 tile for the given coordinates."""
-    req = urllib.request.Request(HIMAWARI_TIMES_URL)
-    with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
-        times = json.loads(resp.read())
+    def load_times():
+        req = urllib.request.Request(HIMAWARI_TIMES_URL)
+        with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
+            return json.loads(resp.read()) or None
+
+    times = _sat_cached("himawari-times", _SAT_TIMES_TTL, load_times)
     if not times:
         return None
     latest = times[-1]
@@ -217,16 +240,23 @@ def _fetch_himawari_tile(lat, lon, ssl_ctx):
         basetime=latest["basetime"], validtime=latest["validtime"],
         z=SATELLITE_ZOOM, x=x, y=y,
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
-    with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-        return resp.read()
+
+    def load_tile():
+        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
+        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+            return resp.read()
+
+    return _sat_cached(url, _SAT_IMAGE_TTL, load_tile)
 
 
 def _fetch_goes_full_disk(url, ssl_ctx):
     """Fetch the latest GOES full-disk IR image (1808x1808, ~200KB)."""
-    req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
-    with urllib.request.urlopen(req, timeout=30, context=ssl_ctx) as resp:
-        return resp.read()
+    def load():
+        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
+        with urllib.request.urlopen(req, timeout=30, context=ssl_ctx) as resp:
+            return resp.read()
+
+    return _sat_cached(url, _SAT_IMAGE_TTL, load)
 
 
 def handle_api_tile_logic(path):

@@ -38,126 +38,213 @@ from .utils import load_cities
 
 import mimetypes
 mimetypes.add_type('application/wasm', '.wasm')
+mimetypes.add_type('text/javascript', '.js')
+mimetypes.add_type('text/javascript', '.mjs')
 
 PORT = int(os.environ.get("PORT", 3000))
-_server_start_time = time.time() if 'time' in dir() else 0
+_server_start_time = time.time()
 
 # ─── Simple in-memory rate limiter ───
 _rate_limit_store = {}
+_rate_limit_lock = threading.Lock()
 _RATE_LIMIT_WINDOW = 60  # seconds
 _RATE_LIMIT_MAX = 300    # max requests per window per IP
 
+
 def _check_rate_limit(client_ip):
     now = time.time()
-    entry = _rate_limit_store.get(client_ip)
-    if entry and now - entry["start"] < _RATE_LIMIT_WINDOW:
-        if entry["count"] >= _RATE_LIMIT_MAX:
-            return False
-        entry["count"] += 1
-    else:
-        _rate_limit_store[client_ip] = {"start": now, "count": 1}
+    with _rate_limit_lock:
+        # Drop expired windows so the dict cannot grow without bound
+        if len(_rate_limit_store) > 5000:
+            for ip in [k for k, v in _rate_limit_store.items() if now - v["start"] >= _RATE_LIMIT_WINDOW]:
+                del _rate_limit_store[ip]
+        entry = _rate_limit_store.get(client_ip)
+        if entry and now - entry["start"] < _RATE_LIMIT_WINDOW:
+            if entry["count"] >= _RATE_LIMIT_MAX:
+                return False
+            entry["count"] += 1
+        else:
+            _rate_limit_store[client_ip] = {"start": now, "count": 1}
     return True
 
 
+# ─── Static file serving ───
+# Only these paths are public. Everything else in the repo (.git, .env,
+# settings.json, backend/*.py, android-v2/ ...) used to be downloadable
+# because SimpleHTTPRequestHandler serves the whole working directory.
+_STATIC_FILES = {"/index.html", "/ar.html", "/manifest.json", "/sw.js", "/favicon.ico"}
+_STATIC_DIRS = ("/lib/", "/src/", "/test-skydata/", "/docs/")
+# Long-lived cache for vendored libraries and data that rarely change;
+# app code (html/js/css under src/) is revalidated every load (cheap 304).
+_LONG_CACHE_DIRS = ("/lib/", "/test-skydata/", "/docs/")
+_COMPRESSIBLE_EXTS = {".html", ".css", ".js", ".mjs", ".json", ".svg", ".txt", ".wasm", ".eph", ".utf8", ".md"}
+_gzip_cache = {}  # (abs_path, mtime_ns, size) -> gzipped bytes
+_gzip_cache_lock = threading.Lock()
+_GZIP_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_gzip_cache_bytes = 0
+
+
+def _gzip_cached(abs_path, st):
+    global _gzip_cache_bytes
+    key = (abs_path, st.st_mtime_ns, st.st_size)
+    with _gzip_cache_lock:
+        hit = _gzip_cache.get(key)
+    if hit is not None:
+        return hit
+    with open(abs_path, "rb") as f:
+        raw = f.read()
+    data = gzip.compress(raw, compresslevel=6)
+    with _gzip_cache_lock:
+        if _gzip_cache_bytes + len(data) > _GZIP_CACHE_MAX_BYTES:
+            _gzip_cache.clear()
+            _gzip_cache_bytes = 0
+        _gzip_cache[key] = data
+        _gzip_cache_bytes += len(data)
+    return data
+
+
+def _read_json_body(handler, limit):
+    length = min(int(handler.headers.get("Content-Length", 0) or 0), limit)
+    return json.loads(handler.rfile.read(length).decode("utf-8") or "null")
+
+
 class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
-    # File extensions that should be cached aggressively
-    _CACHEABLE_EXTS = {'.css', '.js', '.wasm', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.woff', '.woff2', '.ttf', '.json'}
-    # Content types worth compressing
-    _COMPRESSIBLE_CTYPES = {'text/html', 'text/css', 'text/javascript', 'application/javascript',
-                            'application/json', 'image/svg+xml', 'text/plain', 'application/wasm'}
+    def send_header(self, keyword, value):
+        if keyword.lower() == "cache-control":
+            self._cache_header_sent = True
+        super().send_header(keyword, value)
+
+    def _client_ip(self):
+        return self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
+
+    def _rate_limited(self):
+        if self.path.startswith("/api/") and not self.path.startswith(("/api/tile-proxy/", "/api/tile/")):
+            if not _check_rate_limit(self._client_ip()):
+                self._json(429, {"error": "Too many requests. Slow down."})
+                return True
+        return False
 
     def do_GET(self):
-        # Rate limit check (exclude tile proxy calls)
-        if self.path.startswith("/api/") and not self.path.startswith("/api/tile-proxy/"):
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or self.client_address[0]
-            if not _check_rate_limit(client_ip):
-                self.send_response(429)
-                self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Too many requests. Slow down."}')
-                return
-
-        # Route API calls through the registry
+        self._cache_header_sent = False
+        if self._rate_limited():
+            return
         handler = find_route(self.path, "GET")
         if handler:
             handler(self)
         else:
-            super().do_GET()
+            self._serve_static()
+
+    def do_HEAD(self):
+        self._cache_header_sent = False
+        self._serve_static(head_only=True)
+
+    def _serve_static(self, head_only=False):
+        url_path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if url_path in ("", "/"):
+            url_path = "/index.html"
+        parts = url_path.split("/")
+        allowed = url_path in _STATIC_FILES or url_path.startswith(_STATIC_DIRS)
+        if not allowed or any(p.startswith(".") for p in parts if p) or ".." in parts:
+            self.send_error(404, "File not found")
+            return
+        abs_path = self.translate_path(url_path)
+        root = os.path.realpath(os.getcwd())
+        if not os.path.realpath(abs_path).startswith(root + os.sep) or not os.path.isfile(abs_path):
+            self.send_error(404, "File not found")
+            return
+
+        st = os.stat(abs_path)
+        etag = '"%x-%x"' % (st.st_mtime_ns, st.st_size)
+        last_modified = self.date_time_string(int(st.st_mtime))
+        cache_control = (
+            "public, max-age=86400" if url_path.startswith(_LONG_CACHE_DIRS) else "no-cache"
+        )
+        inm = self.headers.get("If-None-Match")
+        ims = self.headers.get("If-Modified-Since")
+        not_modified = (inm is not None and etag in [t.strip() for t in inm.split(",")]) or (
+            inm is None and ims == last_modified
+        )
+        if not_modified:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            return
+
+        ext = os.path.splitext(abs_path)[1].lower()
+        ctype = self.guess_type(abs_path)
+        accepts_gzip = "gzip" in self.headers.get("Accept-Encoding", "")
+        if accepts_gzip and ext in _COMPRESSIBLE_EXTS and st.st_size > 512:
+            body = _gzip_cached(abs_path, st)
+            encoding = "gzip"
+        else:
+            with open(abs_path, "rb") as f:
+                body = f.read()
+            encoding = None
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", last_modified)
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
 
     def do_POST(self):
+        self._cache_header_sent = False
+        if self._rate_limited():
+            return
         if self.path == "/api/favorites":
-            content_length = min(int(self.headers.get("Content-Length", 0)), 65536)
-            post_data = self.rfile.read(content_length)
             try:
-                data = json.loads(post_data.decode("utf-8"))
+                data = _read_json_body(self, 65536)
+                if not isinstance(data, list):
+                    raise ValueError("favorites must be a list")
                 with open("backend/data/favorites.json", "w") as f:
                     json.dump(data, f)
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"success": true}')
+                self._json(200, {"success": True})
             except Exception:
-                self.send_response(500)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Failed to save"}')
+                self._json(500, {"error": "Failed to save"})
         elif self.path == "/api/bortle-batch":
-            content_length = min(int(self.headers.get("Content-Length", 0)), 65536)
-            post_data = self.rfile.read(content_length)
             try:
-                data = handle_api_bortle_batch_logic(post_data.decode("utf-8"))
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(json.dumps(data).encode("utf-8"))
+                body = _read_json_body(self, 65536)
+                if not isinstance(body, list) or len(body) > 200:
+                    raise ValueError("expected a list of at most 200 points")
+                self._json(200, handle_api_bortle_batch_logic(body))
             except Exception as e:
                 print("Bortle batch error:", e)
-                self.send_response(500)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Batch bortle failed"}')
+                self._json(500, {"error": "Batch bortle failed"})
         elif self.path == "/api/settings":
-            content_length = min(int(self.headers.get("Content-Length", 0)), 8192)
-            post_data = self.rfile.read(content_length)
             try:
-                new_data = json.loads(post_data.decode("utf-8"))
-                # Merge into existing settings so we don't lose email/password/keys
+                new_data = _read_json_body(self, 8192) or {}
+                # Only public, validated keys may be changed from the browser.
+                # Email/app-password stay server-side and are never overwritten here.
+                interval = int(new_data.get("interval"))
+                if not 10 <= interval <= 7 * 86400:
+                    raise ValueError("interval out of range")
                 existing = {}
                 if os.path.exists("settings.json"):
                     with open("settings.json", "r") as f:
                         existing = json.load(f)
-                existing.update(new_data)
+                existing["interval"] = interval
                 with open("settings.json", "w") as f:
                     json.dump(existing, f)
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"success": true}')
+                self._json(200, {"success": True})
             except Exception:
-                self.send_response(500)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Failed to save settings"}')
+                self._json(400, {"error": "Failed to save settings"})
         elif self.path == "/api/test-notification":
             try:
                 handle_test_notification()
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"success": true}')
+                self._json(200, {"success": True})
             except Exception:
-                self.send_response(500)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                self.wfile.write(b'{"error": "Failed to trigger notification"}')
+                self._json(500, {"error": "Failed to trigger notification"})
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._json(404, {"error": "Not found"})
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -167,8 +254,9 @@ class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
     def end_headers(self):
-        # No caching — always fetch fresh from server
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        # API responses are dynamic: never cache unless the route chose a policy
+        if not getattr(self, "_cache_header_sent", False):
+            self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
     def get_status_color(self, status_code):
@@ -237,6 +325,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def start_server():
     global _server_start_time
     _server_start_time = time.time()
+    ThreadedHTTPServer._start_time = _server_start_time
     # Attach _json helper to handler class for route functions
     CORSRequestHandler._json = _route_json
     load_cities()

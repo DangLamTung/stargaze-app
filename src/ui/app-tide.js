@@ -154,6 +154,11 @@ export async function renderTidePanel(lat, lon) {
     setupTideChartDrag();
     drawTideChart();
     updateTideStatus(data.tides);
+    loadCurve(lat, lon, station)
+      .then(() => {
+        if (renderId === _renderId) updateTideStatus(data.tides);
+      })
+      .catch(() => {});
 
     tbl.innerHTML = data.tides
       .map(t => {
@@ -170,10 +175,12 @@ export async function renderTidePanel(lat, lon) {
     if (src) {
       let sourceName;
       if (data.usingConstants) sourceName = 'Published harmonic constants (VN Marine Center)';
-      else if (data.source === 'open-meteo') sourceName = 'Open-Meteo Marine (Copernicus model, ~chart datum)';
+      else if (data.source === 'open-meteo')
+        sourceName = 'Open-Meteo Marine model · heights above estimated lowest low water';
       else if (data.source === 'tide-forecast.com') sourceName = 'tide-forecast.com';
       else if (data.source === 'cau-ca.com') sourceName = 'cau-ca.com (Vietnam tide tables)';
-      else if (data.source && data.source.indexOf('harmonic') === 0) sourceName = 'Harmonic model (estimated)';
+      else if (data.source && data.source.indexOf('harmonic') === 0)
+        sourceName = 'Estimate from Moon and Sun positions · times approximate';
       else sourceName = data.source || 'Unknown';
       src.textContent = 'Source: ' + sourceName;
     }
@@ -185,6 +192,20 @@ export async function renderTidePanel(lat, lon) {
   } catch (e) {
     if (renderId === _renderId) sec.style.display = 'none';
   }
+}
+
+/** Linear interpolation on the 15-minute curve; null when outside it. */
+function curveHeightAt(points, ms) {
+  if (!points || points.length < 2) return null;
+  for (let i = 1; i < points.length; i++) {
+    const t1 = points[i].time.getTime();
+    if (t1 < ms) continue;
+    const t0 = points[i - 1].time.getTime();
+    if (t0 > ms) return null;
+    const f = t1 > t0 ? (ms - t0) / (t1 - t0) : 0;
+    return points[i - 1].height + (points[i].height - points[i - 1].height) * f;
+  }
+  return null;
 }
 
 function updateTideStatus(tides) {
@@ -227,11 +248,12 @@ function updateTideStatus(tides) {
     const label = falling ? 'Falling' : 'Rising';
     const minToNext = Math.round((new Date(next.time) - now) / 60000);
     const h = minToNext >= 60 ? Math.floor(minToNext / 60) + 'h ' + (minToNext % 60) + 'm' : minToNext + 'm';
-    // Current water level: cosine-interpolate between the surrounding
-    // extremes. The old code displayed the *previous extreme* height as if it
-    // were the current height.
+    // Current water level: read it off the model curve when it is loaded,
+    // otherwise cosine-interpolate between the surrounding extremes.
     let curH = '--';
-    if (prev.height != null && next.height != null) {
+    const fromCurve = curveHeightAt(_curve.points, now.getTime());
+    if (fromCurve != null) curH = fromCurve.toFixed(1);
+    else if (prev.height != null && next.height != null) {
       const t0 = new Date(prev.time).getTime();
       const t1 = new Date(next.time).getTime();
       if (t1 > t0) {

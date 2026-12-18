@@ -1,0 +1,422 @@
+/* ═══════════════════════════════════════════
+   StarGaze — refreshed theme (loaded after main.css)
+   Calmer night palette, one typeface, fewer blur layers,
+   clear focus states, and motion that respects user settings.
+   Layout and behaviour stay in the original stylesheets;
+   this file only restyles.
+   ═══════════════════════════════════════════ */
+
+:root {
+  --bg-primary: #05070f;
+  --surface-0: rgba(9, 13, 26, 0.9);
+  --surface-1: rgba(17, 23, 41, 0.72);
+  --surface-2: rgba(28, 36, 60, 0.72);
+  --bg-card: var(--surface-1);
+  --bg-card-hover: var(--surface-2);
+  --bg-glass: var(--surface-0);
+  --border-glass: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.26);
+  --border-glow: rgba(125, 211, 252, 0.35);
+
+  --text-primary: #e7ecf5;
+  --text-secondary: #a3afc4;
+  --text-muted: #6f7b93;
+
+  --accent: #7dd3fc; /* sky-300: primary accent */
+  --accent-strong: #38bdf8;
+  --accent-soft: rgba(125, 211, 252, 0.12);
+  --accent-cyan: #7dd3fc;
+  --accent-purple: #c4b5fd;
+  --accent-gold: #fcd34d;
+  --accent-green: #6ee7b7;
+  --accent-orange: #fdba74;
+  --accent-red: #fca5a5;
+
+  --gradient-cyan: linear-gradient(135deg, #7dd3fc, #a78bfa);
+  --gradient-score: linear-gradient(135deg, #6ee7b7, #7dd3fc);
+
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 6px 20px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 12px 36px rgba(0, 0, 0, 0.5);
+  --focus-ring: 0 0 0 2px var(--bg-primary), 0 0 0 4px var(--accent);
+
+  --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-heading: var(--font-body);
+
+  --transition:
+    background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease,
+    opacity 0.18s ease;
+}
+
+body {
+  font-feature-settings: 'cv11', 'ss01';
+  letter-spacing: -0.005em;
+}
+
+/* Numbers line up in scores, times and tables */
+.now-score-value,
+.best-banner-score,
+.score-card,
+.stat-value,
+.now-metric-value,
+.sky-col-val,
+.event-day,
+#tide-table,
+.weather-temp {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ─── Focus: visible for keyboard users only ─── */
+:where(button, a, input, select, textarea, [role='button'], [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: var(--radius-sm);
+}
+
+/* ─── Header ─── */
+.floating-header {
+  background: rgba(7, 10, 20, 0.88);
+  border-color: var(--border-glass);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-pop);
+}
+.floating-header input,
+.search-container input {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-glass);
+  border-radius: 10px;
+  color: var(--text-primary);
+  transition: var(--transition);
+}
+.floating-header input:hover,
+.search-container input:hover {
+  border-color: var(--border-strong);
+}
+.floating-header input:focus,
+.search-container input:focus {
+  border-color: var(--accent);
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.floating-header input::placeholder {
+  color: var(--text-muted);
+}
+
+/* ─── Floating action buttons ─── */
+.fab-btn {
+  border-radius: 12px;
+  border-color: var(--border-glass);
+  background: rgba(10, 14, 28, 0.9);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+.fab-btn:hover {
+  border-color: var(--border-strong);
+  background: rgba(24, 32, 56, 0.95);
+}
+.fab-ar {
+  background: linear-gradient(135deg, rgba(125, 211, 252, 0.22), rgba(167, 139, 250, 0.22));
+  border-color: rgba(125, 211, 252, 0.4);
+}
+.icon-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* ─── Side panel: one blur layer, not three ─── */
+.floating-panel {
+  background: rgba(6, 9, 19, 0.9);
+  border-color: var(--border-glass);
+  border-radius: var(--radius-xl);
+  gap: 1rem;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+.panel-handle {
+  background: rgba(6, 9, 19, 0.96);
+  backdrop-filter: none;
+}
+
+/* Cards inside the panel sit on an already blurred surface,
+   so a second backdrop blur only costs GPU time. */
+.floating-panel .glass-card,
+.floating-panel .score-card {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.glass-card {
+  background: var(--surface-1);
+  border-color: var(--border-glass);
+  border-radius: var(--radius-lg);
+  padding: 14px;
+  box-shadow: var(--shadow-card);
+}
+.glass-card:hover {
+  border-color: var(--border-strong);
+}
+
+.section-title {
+  font-size: 1.02rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  margin-bottom: 12px;
+  gap: 8px;
+  color: var(--text-primary);
+}
+.section-title .title-icon {
+  font-size: 1rem;
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
+.section-sub {
+  margin: -6px 0 12px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+/* ─── Section jump bar ─── */
+.panel-nav {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 2px;
+  margin: -4px 0 4px;
+  background: linear-gradient(rgba(6, 9, 19, 0.98) 70%, rgba(6, 9, 19, 0));
+  scrollbar-width: none;
+}
+.panel-nav::-webkit-scrollbar {
+  display: none;
+}
+.panel-nav-link {
+  flex-shrink: 0;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-glass);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 550;
+  text-decoration: none;
+  transition: var(--transition);
+}
+.panel-nav-link:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.panel-nav-link.is-active {
+  color: #04111d;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.panel-nav-link.hidden {
+  display: none;
+}
+
+/* ─── "Now" recommendation (was inline styles) ─── */
+.now-recommendation {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid rgba(125, 211, 252, 0.2);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+.now-recommendation:empty {
+  display: none;
+}
+
+/* ─── Best-night banner: no endless glow animation ─── */
+.best-banner {
+  animation: none;
+  background: linear-gradient(135deg, rgba(110, 231, 183, 0.08), rgba(125, 211, 252, 0.08));
+  border-color: rgba(110, 231, 183, 0.28);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+}
+
+/* ─── Nightly score cards ─── */
+.score-cards {
+  gap: 10px;
+}
+.score-card {
+  background: var(--surface-1);
+  border-color: var(--border-glass);
+  border-radius: var(--radius-lg);
+  padding: 14px 12px;
+}
+.score-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+.score-card.best-night {
+  border-color: rgba(110, 231, 183, 0.45);
+  background: rgba(110, 231, 183, 0.06);
+}
+.score-card.today {
+  border-color: rgba(125, 211, 252, 0.4);
+}
+
+/* ─── Buttons ─── */
+.btn-submit {
+  border-radius: 10px;
+  font-weight: 600;
+  transition: var(--transition);
+}
+.btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.btn-ghost:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.chip {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-glass);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.chip:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.chip.is-active,
+.chip[aria-pressed='true'] {
+  color: #04111d;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.chart-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+/* ─── Favourites list ─── */
+.fav-score {
+  display: inline-block;
+  min-width: 2.4em;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.fav-score-great {
+  color: #052e1c;
+  background: var(--accent-green);
+}
+.fav-score-good {
+  color: #2b1a02;
+  background: var(--accent-gold);
+}
+.fav-score-fair {
+  color: #2d0707;
+  background: var(--accent-red);
+}
+
+/* ─── Curated dark-sky spots ─── */
+.curated-spot-btn {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  column-gap: 10px;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-glass);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+  transition: var(--transition);
+}
+.curated-spot-btn:hover {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.05);
+}
+.curated-spot-icon {
+  grid-row: span 2;
+  font-size: 1.1rem;
+}
+.curated-spot-btn strong {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.curated-spot-btn small {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+/* ─── Modals ─── */
+.modal {
+  background: rgba(10, 14, 28, 0.97);
+  border-color: var(--border-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-pop);
+}
+
+/* ─── Toasts ─── */
+.toast {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
+}
+
+/* ─── Motion ─── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The twinkling star field repaints the whole screen forever;
+   keep it only on larger screens where it is cheap enough. */
+@media (max-width: 768px) {
+  .stars {
+    animation: none;
+  }
+}

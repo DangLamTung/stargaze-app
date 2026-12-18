@@ -17,16 +17,50 @@
     <!-- Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
-    />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
 
     <!-- Leaflet CSS -->
     <link rel="stylesheet" href="lib/leaflet.css" />
 
-    <!-- App CSS -->
-    <link rel="stylesheet" href="src/styles/main.css?v=22" />
+    <!-- App CSS: linked directly (main.css used to @import these one after another) -->
+    <link rel="stylesheet" href="src/styles/ar-mode.css" />
+    <link rel="stylesheet" href="src/styles/components.css" />
+    <link rel="stylesheet" href="src/styles/map.css" />
+    <link rel="stylesheet" href="src/styles/sky.css" />
+    <link rel="stylesheet" href="src/styles/tide.css" />
+    <link rel="stylesheet" href="src/styles/ar-time.css" />
+    <link rel="stylesheet" href="src/styles/main.css?v=23" />
+    <link rel="stylesheet" href="src/styles/theme.css?v=1" />
+    <link rel="stylesheet" href="src/styles/events.css?v=1" />
+
+    <!-- Fetch the whole app module graph in parallel instead of import-by-import -->
+    <link rel="modulepreload" href="src/ui/app.js?v=40" />
+    <link rel="modulepreload" href="src/core/weather-service.js" />
+    <link rel="modulepreload" href="src/core/weather-sources.js" />
+    <link rel="modulepreload" href="src/core/stargazing-score.js" />
+    <link rel="modulepreload" href="src/core/sky-quality.js" />
+    <link rel="modulepreload" href="src/core/favorites-service.js" />
+    <link rel="modulepreload" href="src/core/reminder-service.js" />
+    <link rel="modulepreload" href="src/ui/map-service.js" />
+    <link rel="modulepreload" href="src/ui/chart-service.js" />
+    <link rel="modulepreload" href="src/ui/sky-map.js" />
+    <link rel="modulepreload" href="src/core/stellarium-engine.js" />
+    <link rel="modulepreload" href="src/core/constants.js" />
+    <link rel="modulepreload" href="src/ui/cloud-layer.js" />
+    <link rel="modulepreload" href="src/ui/toast.js" />
+    <link rel="modulepreload" href="src/ui/wind-layer.js" />
+    <link rel="modulepreload" href="src/core/nearby-best-service.js" />
+    <link rel="modulepreload" href="src/core/bortle-service.js" />
+    <link rel="modulepreload" href="src/core/sky-condition-now.js" />
+    <link rel="modulepreload" href="src/ui/app-render.js" />
+    <link rel="modulepreload" href="src/ui/app-nearby.js" />
+    <link rel="modulepreload" href="src/ui/app-state.js" />
+    <link rel="modulepreload" href="src/ui/app-reminders.js" />
+    <link rel="modulepreload" href="src/ui/app-search.js" />
+    <link rel="modulepreload" href="src/core/utils.js" />
+    <link rel="modulepreload" href="src/ui/app-tide.js" />
+    <link rel="modulepreload" href="src/core/tide-service.js" />
+    <link rel="modulepreload" href="src/ui/app-events.js" />
     <script>
       // Force clear SW cache on load
       if ('serviceWorker' in navigator) {
@@ -400,6 +434,16 @@
 
         <!-- Content (shown after location selected) -->
         <div id="content-sections" class="hidden">
+          <!-- Quick jump between panel sections -->
+          <nav class="panel-nav" id="panel-nav" aria-label="Panel sections">
+            <a href="#now-score-section" class="panel-nav-link">Now</a>
+            <a href="#forecast-section" class="panel-nav-link">Forecast</a>
+            <a href="#events-section" class="panel-nav-link">Events</a>
+            <a href="#sky-section" class="panel-nav-link">Sky</a>
+            <a href="#nearby-best-section" class="panel-nav-link">Nearby</a>
+            <a href="#charts-section" class="panel-nav-link">Charts</a>
+            <a href="#tide-section" class="panel-nav-link">Tide</a>
+          </nav>
           <!-- Location Info -->
           <section id="location-section" class="glass-card location-info animate-in">
             <div class="loc-details">
@@ -518,19 +562,7 @@
                   <div class="now-consensus-title">📊 Source comparison</div>
                 </div>
                 <!-- DSO / Milky Way recommendation -->
-                <div
-                  id="now-recommendation"
-                  style="
-                    margin-top: 12px;
-                    padding: 10px 12px;
-                    background: rgba(0, 212, 255, 0.04);
-                    border: 1px solid rgba(0, 212, 255, 0.08);
-                    border-radius: 8px;
-                    font-size: 0.72rem;
-                    color: #94a3b8;
-                    line-height: 1.6;
-                  "
-                ></div>
+                <div id="now-recommendation" class="now-recommendation"></div>
               </div>
             </div>
           </section>
@@ -553,7 +585,7 @@
           </section>
 
           <!-- Stargazing Score Cards -->
-          <section class="score-cards-wrapper animate-in">
+          <section id="forecast-section" class="score-cards-wrapper animate-in">
             <div class="section-title forecast-section-header">
               <div class="forecast-title-group">
                 <span class="title-icon">⭐</span>
@@ -582,6 +614,38 @@
                 <span class="btn-footer-arrow">▾</span>
               </button>
             </div>
+          </section>
+
+          <!-- Upcoming sky events (computed in src/core/astro-events.js) -->
+          <section id="events-section" class="glass-card events-section animate-in" aria-labelledby="events-title">
+            <div class="section-title">
+              <span class="title-icon">🗓️</span>
+              <span id="events-title">Upcoming Sky Events</span>
+              <span class="section-sub">next 12 months</span>
+            </div>
+            <div class="events-filters" role="group" aria-label="Filter events">
+              <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="chip" data-filter="meteor" aria-pressed="false">☄️ Meteors</button>
+              <button type="button" class="chip" data-filter="moon" aria-pressed="false">🌑 Moon</button>
+              <button type="button" class="chip" data-filter="eclipse" aria-pressed="false">🌘 Eclipses</button>
+              <button type="button" class="chip" data-filter="planet" aria-pressed="false">🪐 Planets</button>
+              <label class="events-visible-toggle">
+                <input type="checkbox" id="events-visible-only" />
+                Visible from here only
+              </label>
+            </div>
+            <ol id="events-list" class="events-list" aria-live="polite">
+              <li class="events-empty">Calculating…</li>
+            </ol>
+            <button type="button" id="events-more" class="btn-ghost events-more hidden">Show more</button>
+            <p class="events-source">
+              Meteor showers: peak solar longitude and rates from the
+              <a href="https://www.imo.net/resources/calendar/" target="_blank" rel="noopener"
+                >IMO meteor shower calendar</a
+              >. Moon phases, eclipses and planets are computed on your device with
+              <a href="https://github.com/cosinekitty/astronomy" target="_blank" rel="noopener">astronomy-engine</a>
+              (MIT). Times shown in the location's time zone.
+            </p>
           </section>
 
           <!-- Sky Map (Stellarium / VirtualSky) -->
@@ -699,7 +763,7 @@
           </section>
 
           <!-- Nearby Best Place Finder -->
-          <section id="nearby-best-section" class="glass-card animate-in" style="margin-top: 1rem">
+          <section id="nearby-best-section" class="glass-card animate-in">
             <div class="section-title" style="margin-bottom: 0.5rem">
               <span class="title-icon">🧭</span> Clear Skies Nearby
             </div>
@@ -1262,9 +1326,9 @@
     <div id="toast-container" class="toast-container"></div>
 
     <!-- Scripts -->
-    <script src="lib/leaflet.js"></script>
-    <script src="lib/chart.js"></script>
-    <script src="lib/chartjs-plugin-zoom.js"></script>
+    <script defer src="lib/leaflet.js"></script>
+    <script defer src="lib/chart.js"></script>
+    <script defer src="lib/chartjs-plugin-zoom.js"></script>
     <!-- Hidden preload container for Stellarium (cached before AR opens) -->
     <div
       id="ar-preload"
@@ -1610,6 +1674,6 @@
       </div>
     </div>
 
-    <script type="module" src="src/ui/app.js?v=39"></script>
+    <script type="module" src="src/ui/app.js?v=40"></script>
   </body>
 </html>

@@ -64,9 +64,17 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 - Cloud cover, temperature, humidity, visibility
 - +/-12h scrollable time window
 
+### 📅 Upcoming Sky Events
+- Next 12 months for the selected location: meteor shower peaks, full and new moons,
+  lunar and solar eclipses, planet oppositions and Mercury/Venus greatest elongations
+- Local date and time, moon phase at each shower peak, and whether the event is visible from there
+- Computed in the browser with [astronomy-engine](https://github.com/cosinekitty/astronomy) (MIT, vendored in `lib/`);
+  meteor shower peaks (solar longitude) and rates from the
+  [IMO Meteor Shower Calendar](https://www.imo.net/resources/calendar/)
+
 ## Tech Stack
 
-- **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM)
+- **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM), astronomy-engine
 - **Backend**: Python HTTP server, Fly.io deployment
 - **APIs**: Open-Meteo (weather, marine/tide), OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
 

@@ -3,12 +3,8 @@
    Dark space theme · Glassmorphism · Premium
    ═══════════════════════════════════════════ */
 
-@import './ar-mode.css';
-@import './components.css';
-@import './map.css';
-@import './sky.css';
-@import './tide.css';
-@import './ar-time.css';
+/* The partial stylesheets (ar-mode, components, map, sky, tide, ar-time) are
+   linked directly from index.html / ar.html so they download in parallel. */
 
 /* ─── Custom Properties ─── */
 :root {

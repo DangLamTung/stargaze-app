@@ -755,7 +755,7 @@ def handle_api_tide_curve(path):
     )
 
     # Primary: Open-Meteo hourly sea level -> smooth 15-minute curve.
-    series = _fetch_openmeteo_tide(qlat, qlon)
+    series, at_spot = _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override)
     if series:
         datum = _tide_datum(series, max_range)
         now = dt_mod.datetime.now(dt_mod.timezone.utc)
@@ -770,7 +770,12 @@ def handle_api_tide_curve(path):
                     "height": round(height, 3),
                 }
             )
-        return {"points": points, "source": "open-meteo", "stationName": station_name}
+        return {
+            "points": points,
+            "source": "open-meteo",
+            "stationName": None if at_spot else station_name,
+            "atSpot": at_spot,
+        }
 
     # Fallback: tides scraped from tide-forecast.com / cau-ca.com
     tides, scraped_name, scraped_distance, source = _get_real_tide_data(
@@ -1102,6 +1107,26 @@ def _fetch_openmeteo_tide(lat, lon):
     return series
 
 
+# A place closer than this to a reference station is treated as coastal, and the
+# sea-level model is read at the place itself rather than at the station.
+_AT_SPOT_MAX_KM = 60
+
+
+def _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override=None):
+    """Sea-level series for a request: at the chosen spot when it is on the
+    coast, otherwise at the reference station. Returns (series, at_spot).
+
+    Places such as Hòn Đỏ (Ninh Thuận) have no station of their own; they used
+    to get the curve of the nearest station (Cam Ranh), tens of km away. The
+    model is global, so the spot itself is tried first; a land cell returns no
+    data and the station is used instead."""
+    if not station_override and distance is not None and 0 < distance <= _AT_SPOT_MAX_KM:
+        series = _fetch_openmeteo_tide(lat, lon)
+        if series:
+            return series, True
+    return _fetch_openmeteo_tide(qlat, qlon), False
+
+
 def _tide_datum(series, max_range=None):
     """Reference level that heights are measured from (an approximate chart datum).
 
@@ -1234,9 +1259,8 @@ def _significant_extrema(extrema, min_amplitude=0.01):
     return result
 
 
-def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_range):
+def _openmeteo_tide_result(series, at_spot, days, station_name, distance, regime, max_range):
     """Build the /api/tide payload from the Open-Meteo marine model."""
-    series = _fetch_openmeteo_tide(lat, lon)
     if not series:
         return None
     datum = _tide_datum(series, max_range)
@@ -1260,8 +1284,10 @@ def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_r
     return {
         "tides": tides,
         "source": "open-meteo",
-        "stationName": station_name,
-        "stationDistance": distance,
+        # Read at the chosen spot: no borrowed station name or distance to show.
+        "stationName": None if at_spot else station_name,
+        "stationDistance": None if at_spot else distance,
+        "atSpot": at_spot,
         "regime": regime,
         "maxRange": max_range,
         "usingConstants": False,
@@ -1528,8 +1554,9 @@ def handle_api_tide_logic(path):
     )
 
     # 1) Open-Meteo Marine (Copernicus sea-level model) — real data.
+    series, at_spot = _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override)
     result = _openmeteo_tide_result(
-        qlat, qlon, days, station_name, distance, regime, max_range
+        series, at_spot, days, station_name, distance, regime, max_range
     )
     if result and result.get("tides"):
         return result

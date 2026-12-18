@@ -176,7 +176,10 @@ export async function renderTidePanel(lat, lon) {
       let sourceName;
       if (data.usingConstants) sourceName = 'Published harmonic constants (VN Marine Center)';
       else if (data.source === 'open-meteo')
-        sourceName = 'Open-Meteo Marine model · heights above estimated lowest low water';
+        sourceName =
+          'Open-Meteo Marine model' +
+          (data.atSpot ? ' at this spot' : '') +
+          ' · heights above estimated lowest low water';
       else if (data.source === 'tide-forecast.com') sourceName = 'tide-forecast.com';
       else if (data.source === 'cau-ca.com') sourceName = 'cau-ca.com (Vietnam tide tables)';
       else if (data.source && data.source.indexOf('harmonic') === 0)

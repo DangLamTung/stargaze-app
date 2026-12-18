@@ -2,6 +2,10 @@
 Each handler receives (self, path) where self is the CORSRequestHandler instance.
 Add new routes by appending to ROUTES list.
 """
+import gzip
+import json
+import os
+import time
 import urllib.parse
 
 from .api import (
@@ -27,16 +31,22 @@ from .api import (
 
 
 def _json(self, status, data):
+    body = json.dumps(data).encode("utf-8")
+    gz = len(body) > 1024 and "gzip" in (self.headers.get("Accept-Encoding", "") if self.headers else "")
+    if gz:
+        body = gzip.compress(body, compresslevel=5)
     self.send_response(status)
     self.send_header("Content-Type", "application/json")
+    self.send_header("Content-Length", str(len(body)))
+    if gz:
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
     self.send_header("Access-Control-Allow-Origin", "*")
     self.end_headers()
-    import json
-    self.wfile.write(json.dumps(data).encode("utf-8"))
+    self.wfile.write(body)
 
 
 def _health(self):
-    import os, time
     self._json(200, {
         "status": "ok",
         "uptime": time.time() - self.server._start_time if hasattr(self.server, '_start_time') else 0,
@@ -112,8 +122,11 @@ def _tide_curve(self):
     try:
         data = handle_api_tide_curve(self.path)
         self._json(200, data)
+    except ValueError:
+        self._json(400, {"error": "Invalid parameters"})
     except Exception as e:
-        self._json(500, {"error": str(e)})
+        print(f"tide-curve error: {e}")
+        self._json(500, {"error": "Tide curve unavailable"})
 
 
 def _accuweather(self):
@@ -121,8 +134,7 @@ def _accuweather(self):
         data = handle_api_accuweather_current(self.path)
         self._json(200, data)
     except Exception as e:
-        import traceback
-        self._json(500, {"error": str(e), "trace": traceback.format_exc()})
+        self._json(500, {"error": str(e)})
 
 
 def _weatherapi(self):
@@ -163,7 +175,6 @@ def _windy_forecast(self):
 # ─── Favorites (stateful — reads/writes files) ───
 
 def _favorites_get(self):
-    import os
     try:
         data = "[]"
         if os.path.exists("backend/data/favorites.json"):
@@ -174,41 +185,35 @@ def _favorites_get(self):
         self._json(500, {"error": "Failed to read"})
 
 
-def _favorites_post(self):
-    import json as _json
-    content_length = min(int(self.headers.get("Content-Length", 0)), 65536)
-    post_data = self.rfile.read(content_length)
-    try:
-        data = _json.loads(post_data.decode("utf-8"))
-        with open("backend/data/favorites.json", "w") as f:
-            _json.dump(data, f)
-        self._json(200, {"success": True})
-    except Exception:
-        self._json(500, {"error": "Failed to save"})
+
+_curated_cache = None
 
 
 def _curated_spots(self):
-    import os
+    global _curated_cache
     try:
-        data = "[]"
-        if os.path.exists("backend/curated_spots.json"):
+        if _curated_cache is None:
             with open("backend/curated_spots.json", "r") as f:
-                data = f.read()
-        import json as _json
-        self._json(200, _json.loads(data) if isinstance(data, str) else data)
+                _curated_cache = json.load(f)
+        self._json(200, _curated_cache)
+    except FileNotFoundError:
+        self._json(200, [])
     except Exception:
         self._json(500, {"error": "Failed to read"})
 
 
+# Keys the browser is allowed to see. settings.json also holds the alert
+# email address and its app password, which must never leave the server.
+_PUBLIC_SETTINGS = ("interval",)
+
+
 def _settings_get(self):
-    import os
     try:
-        data = "{}"
+        data = {}
         if os.path.exists("settings.json"):
             with open("settings.json", "r") as f:
-                data = f.read()
-        import json as _json
-        self._json(200, _json.loads(data) if isinstance(data, str) else data)
+                data = json.load(f)
+        self._json(200, {k: data[k] for k in _PUBLIC_SETTINGS if k in data})
     except Exception:
         self._json(500, {"error": "Failed to read settings"})
 
@@ -294,7 +299,6 @@ ROUTES = [
     ("/api/windy/current",      _windy_current,     ["GET"]),
     ("/api/windy/forecast",     _windy_forecast,    ["GET"]),
     ("/api/favorites",          _favorites_get,     ["GET"]),
-    ("/api/favorites",          _favorites_post,    ["POST"]),
     ("/api/curated_spots",      _curated_spots,     ["GET"]),
     ("/api/settings",           _settings_get,      ["GET"]),
 

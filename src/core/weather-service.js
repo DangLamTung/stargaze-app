@@ -583,7 +583,45 @@ export function getCurrentConditions(weatherData) {
 /**
  * Fetch combined weather data: past 7 days + next N forecast days (default: 7, max: 16)
  */
-export async function getWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf_ifs025', forecastDays = 7) {
+// ─── Request cache ───
+// The same forecast used to be downloaded again and again: once when a
+// location is picked, again for the "current location" favourite check that
+// ran right after, and again for every model/forecast toggle. Each download is
+// 13 requests, so keep results for a few minutes and share in-flight calls.
+const WEATHER_TTL_MS = 4 * 60 * 1000;
+const WEATHER_CACHE_MAX = 30;
+const _weatherCache = new Map(); // key -> { t, promise }
+
+/** Supplementary sources only refine "now"; never let a slow one hold up the page. */
+const SUPPLEMENTARY_TIMEOUT_MS = 6000;
+function soft(promise, ms = SUPPLEMENTARY_TIMEOUT_MS) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).catch(() => null),
+    new Promise(resolve => {
+      timer = setTimeout(() => resolve(null), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+export function getWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf_ifs025', forecastDays = 7, opts = {}) {
+  const key = [(+lat).toFixed(3), (+lon).toFixed(3), timezone, model, forecastDays].join('|');
+  const now = Date.now();
+  const hit = _weatherCache.get(key);
+  if (!opts.fresh && hit && now - hit.t < WEATHER_TTL_MS) return hit.promise;
+
+  const promise = fetchWeatherData(lat, lon, timezone, model, forecastDays);
+  _weatherCache.set(key, { t: now, promise });
+  promise.catch(() => {
+    if (_weatherCache.get(key)?.promise === promise) _weatherCache.delete(key);
+  });
+  if (_weatherCache.size > WEATHER_CACHE_MAX) {
+    _weatherCache.delete(_weatherCache.keys().next().value);
+  }
+  return promise;
+}
+
+async function fetchWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf_ifs025', forecastDays = 7) {
   const numLat = parseFloat(lat);
   const numLon = parseFloat(lon);
   if (isNaN(numLat) || isNaN(numLon) || numLat < -90 || numLat > 90 || numLon < -180 || numLon > 180) {
@@ -649,22 +687,18 @@ export async function getWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf
       airQualityRes,
     ] = await Promise.all([
       fetchWithTimeout(url, 20000),
-      fetchSatelliteCloud(numLat, numLon),
-      fetchMetarCurrent(numLat, numLon),
-      fetchWeatherApiCurrent(numLat, numLon),
-      fetchOwmCurrent(numLat, numLon),
-      fetchMetNoCurrent(numLat, numLon),
-      fetchMetNoForecast(numLat, numLon),
-      fetchWeatherApiForecast(numLat, numLon),
-      fetchAccuWeatherCurrent(numLat, numLon),
-      fetchWindyCurrent(numLat, numLon),
-      fetchWindyForecast(numLat, numLon),
-      fetchWithTimeout(pressureUrl, 8000)
-        .then(r => (r.ok ? r.json() : null))
-        .catch(() => null),
-      fetchWithTimeout(aqUrl, 8000)
-        .then(r => (r.ok ? r.json() : null))
-        .catch(() => null),
+      soft(fetchSatelliteCloud(numLat, numLon)),
+      soft(fetchMetarCurrent(numLat, numLon)),
+      soft(fetchWeatherApiCurrent(numLat, numLon)),
+      soft(fetchOwmCurrent(numLat, numLon)),
+      soft(fetchMetNoCurrent(numLat, numLon)),
+      soft(fetchMetNoForecast(numLat, numLon)),
+      soft(fetchWeatherApiForecast(numLat, numLon)),
+      soft(fetchAccuWeatherCurrent(numLat, numLon)),
+      soft(fetchWindyCurrent(numLat, numLon)),
+      soft(fetchWindyForecast(numLat, numLon)),
+      soft(fetchWithTimeout(pressureUrl, 8000).then(r => (r.ok ? r.json() : null))),
+      soft(fetchWithTimeout(aqUrl, 8000).then(r => (r.ok ? r.json() : null))),
     ]);
     if (!weatherRes.ok) throw new Error(`Weather API error: ${weatherRes.status}`);
     const weatherJson = await weatherRes.json();

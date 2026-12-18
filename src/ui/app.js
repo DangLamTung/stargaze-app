@@ -72,16 +72,22 @@ import {
 import { setupReminderModal, closeReminderModal } from './app-reminders.js';
 import { init as initSearch, showRecentSearches, setToast } from './app-search.js';
 import { init as initTide, renderTidePanel } from './app-tide.js';
+import { renderEventsPanel, initPanelNav, syncPanelNav } from './app-events.js';
 
 let refreshTimer = null;
 let refreshIntervalMs = 5 * 60 * 1000; // default 5 min
 
 function restartRefresh() {
-  stopNowRefresh();
-  startNowRefresh();
+  startNowRefresh(false);
 }
 
 const $ = id => document.getElementById(id);
+/** Escape text before putting it in innerHTML (place names come from geocoders and users). */
+const esc = v =>
+  String(v ?? '').replace(
+    /[&<>"']/g,
+    c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+  );
 let cloudAnimating = false;
 
 // Global Error & Promise Rejection Handlers
@@ -117,25 +123,32 @@ export function renderFavoritesList() {
 
   container.innerHTML = favs
     .map(f => {
-      const bg = f.image ? `<img src="${f.image}" alt="${f.name}">` : `<div class="favorite-card-fallback"></div>`;
+      const name = esc(f.name);
+      const bg = f.image ? `<img src="${esc(f.image)}" alt="${name}">` : `<div class="favorite-card-fallback"></div>`;
       const score = window._favScores?.[f.name];
-      const scoreBadge = score
-        ? `<span style="font-size:0.65rem;color:${score.score >= 80 ? '#00e676' : score.score >= 60 ? '#76ff03' : '#ffea00'};margin-left:4px;">${score.score}</span>`
-        : '';
+      const tier = score ? (score.score >= 80 ? 'great' : score.score >= 60 ? 'good' : 'fair') : '';
+      const scoreBadge = score ? `<span class="fav-score fav-score-${tier}">${score.score}</span>` : '';
       return `
-      <div class="favorite-card" data-lat="${f.latitude}" data-lon="${f.longitude}" data-name="${f.name}" data-country="${f.country || ''}">
+      <div class="favorite-card" role="button" tabindex="0" data-lat="${f.latitude}" data-lon="${f.longitude}" data-name="${name}" data-country="${esc(f.country)}">
         ${bg}
-        <div class="favorite-card-overlay" title="${f.name}">${f.name}${scoreBadge}</div>
+        <div class="favorite-card-overlay" title="${name}">${name}${scoreBadge}</div>
       </div>
     `;
     })
     .join('');
 
   container.querySelectorAll('.favorite-card').forEach(el => {
-    el.addEventListener('click', () => {
+    const open = () => {
       const { lat, lon, name, country } = el.dataset;
       selectLocation({ latitude: parseFloat(lat), longitude: parseFloat(lon), name, country });
       $('search-results').classList.remove('visible');
+    };
+    el.addEventListener('click', open);
+    el.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open();
+      }
     });
   });
 }
@@ -376,6 +389,7 @@ $('save-settings-btn')?.addEventListener('click', async () => {
 // ─── Init ───
 function init() {
   initMap('map');
+  initPanelNav();
 
   // AccuWeather toggle listener — attach once
   $('settings-accuweather')?.addEventListener('change', updateAccuLabel);
@@ -391,7 +405,7 @@ function init() {
     .catch(() => {})
     .finally(() => {
       // Start refresh with correct interval (or default 5 min if load fails)
-      startNowRefresh();
+      startNowRefresh(true);
       startForecastWatch();
       startFavoritesWatch();
     });
@@ -418,18 +432,12 @@ function init() {
         spots.forEach(spot => {
           const icon = spot.type === 'mirror_sea' ? '🪞' : '⭐';
           const btn = document.createElement('button');
-          btn.style.cssText =
-            'text-align: left; background: transparent; border: none; color: white; cursor: pointer; padding: 6px; border-radius: 6px; transition: background 0.2s;';
+          btn.type = 'button';
+          btn.className = 'curated-spot-btn';
           btn.innerHTML =
-            icon +
-            ' <strong style="font-size: 0.95rem;">' +
-            spot.name +
-            '</strong><br><span style="font-size: 0.75rem; color: #94a3b8;">' +
-            (spot.bortle ? 'Class ' + spot.bortle + ' • ' : '') +
-            spot.admin1 +
-            '</span>';
-          btn.onmouseover = () => (btn.style.background = 'rgba(255,255,255,0.1)');
-          btn.onmouseout = () => (btn.style.background = 'transparent');
+            `<span class="curated-spot-icon">${icon}</span>` +
+            `<span><strong>${esc(spot.name)}</strong>` +
+            `<small>${spot.bortle ? 'Bortle ' + esc(spot.bortle) + ' · ' : ''}${esc(spot.admin1)}</small></span>`;
           btn.onclick = () => {
             selectLocation({
               latitude: spot.latitude,
@@ -927,10 +935,10 @@ async function selectLocation(location) {
     import('./app-nearby.js').then(m => m.updateWindyHud(state));
 
     initSkyMapView();
-    renderTidePanel(location.latitude, location.longitude);
+    Promise.resolve(renderTidePanel(location.latitude, location.longitude)).finally(syncPanelNav);
 
-    startNowRefresh();
-    startForecastWatch();
+    startNowRefresh(false);
+    renderEventsPanel(state);
 
     // Preload Stellarium for instant AR mode
     import('./ar-mode.js').then(m => m.preloadStellarium(location.latitude, location.longitude));
@@ -944,6 +952,7 @@ async function selectLocation(location) {
     }, 100);
   } catch (err) {
     if (reqId === _selectReqId) {
+      renderEventsPanel(state); // events don't depend on the weather data
       console.error('Failed:', err);
       showToast(`Failed to load weather: ${err.message}`, 'error');
     }
@@ -1070,7 +1079,7 @@ async function handleToggleForecastDays() {
       state.weatherModel,
       14,
     );
-    const observedCloud = (state.weatherData?.current?.cloudCover ?? weatherData14.current?.cloudCover) ?? null;
+    const observedCloud = state.weatherData?.current?.cloudCover ?? weatherData14.current?.cloudCover ?? null;
     const scores14 = calculateAllScores(weatherData14, state.bortleClass, observedCloud).slice(0, 14);
     state.weatherData14 = weatherData14;
     state.scores14 = scores14;
@@ -1099,10 +1108,17 @@ function initSkyMapView() {
 }
 
 // ─── Auto-refresh (weather + notifications for favorites & forecast) ───
-function startNowRefresh() {
+/**
+ * (Re)start the periodic refresh. Notifications are only sent when the timer
+ * fires (or on app start); picking a location used to re-download weather for
+ * every favourite and push a notification for each one immediately.
+ */
+function startNowRefresh(runChecksNow = false) {
   stopNowRefresh();
-  checkAllFavorites();
-  checkAndNotifyForecast();
+  if (runChecksNow) {
+    checkAllFavorites();
+    checkAndNotifyForecast();
+  }
   refreshTimer = setInterval(async () => {
     if (state.location && !state.loading) {
       try {
@@ -1137,9 +1153,9 @@ async function checkAndNotifyForecast() {
   if (!state.location || !state.weatherData || !('Notification' in window) || Notification.permission !== 'granted')
     return;
   try {
-    const bortle = await estimateBortleClass(state.location.latitude, state.location.longitude).catch(function () {
-      return 7;
-    });
+    const bortle =
+      state.bortleClass ??
+      (await estimateBortleClass(state.location.latitude, state.location.longitude).catch(() => 7));
     const cur = state.weatherData.current || {};
     const scores = calculateAllScores(state.weatherData, bortle, cur.cloudCover ?? null);
     const body = buildForecastBody(scores);
@@ -1180,45 +1196,45 @@ function buildForecastBody(scores) {
 // ─── Favorites watcher ───
 window._favScores = {};
 
-function startFavoritesWatch() {
-  checkAllFavorites();
-}
+function startFavoritesWatch() {}
 function stopFavoritesWatch() {}
 
 async function checkAllFavorites() {
+  // Background checks only run for users who turned notifications on
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
 
   const locs = [];
-  if (state.location)
-    locs.push({ name: state.location.name, lat: state.location.latitude, lon: state.location.longitude });
   const favs = getFavorites();
   for (let i = 0; i < favs.length; i++) {
     const f = favs[i];
-    if (
+    const isCurrent =
       state.location &&
       Math.abs(f.latitude - state.location.latitude) < 0.01 &&
-      Math.abs(f.longitude - state.location.longitude) < 0.01
-    )
-      continue;
-    locs.push({ name: f.name, lat: f.latitude, lon: f.longitude });
+      Math.abs(f.longitude - state.location.longitude) < 0.01;
+    // The current location is reported by checkAndNotifyForecast()
+    locs.push({ name: f.name, lat: f.latitude, lon: f.longitude, notify: !isCurrent });
   }
   if (!locs.length) return;
 
-  for (let j = 0; j < locs.length; j++) {
-    const loc = locs[j];
-    try {
-      const wd = await getWeatherData(loc.lat, loc.lon, 'auto');
-      const cur = wd.current || {};
-      const bortle = await estimateBortleClass(loc.lat, loc.lon).catch(function () {
-        return 7;
-      });
-      const scores = calculateAllScores(wd, bortle, cur.cloudCover ?? null);
-      const body = buildForecastBody(scores);
-      sendNotification('📍 ' + loc.name, body, 'loc-' + loc.name.replace(/\s/g, '-'));
-    } catch (e) {
-      console.warn('Check failed for ' + loc.name + ':', e);
-    }
-  }
+  // Fetch all favourites in parallel (was one after another).
+  await Promise.all(
+    locs.map(async loc => {
+      try {
+        const [wd, bortle] = await Promise.all([
+          getWeatherData(loc.lat, loc.lon, 'auto', state.weatherModel),
+          estimateBortleClass(loc.lat, loc.lon).catch(() => 7),
+        ]);
+        const scores = calculateAllScores(wd, bortle, wd.current?.cloudCover ?? null);
+        // Feeds the score badge on each favourite card (was never filled in).
+        if (scores[0]) window._favScores[loc.name] = { score: scores[0].score };
+        if (loc.notify) {
+          sendNotification('📍 ' + loc.name, buildForecastBody(scores), 'loc-' + loc.name.replace(/\s/g, '-'));
+        }
+      } catch (e) {
+        console.warn('Check failed for ' + loc.name + ':', e);
+      }
+    }),
+  );
   renderFavoritesList();
 }
 

@@ -42,7 +42,8 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 </p>
 
 ### 🌊 Tide & Sea
-- Tide predictions from Open-Meteo Marine (`sea_level_height_msl`, Copernicus model)
+- Tide predictions from [TidesAtlas](https://tidesatlas.com/) when `TIDESATLAS_API_KEY` is set (calibrated stations within 50 km, otherwise the FES2022 model at the exact point), cached per place per day
+- Otherwise Open-Meteo Marine (`sea_level_height_msl`, Copernicus model), read at the chosen spot when it is on the coast
 - Fallback to tide-forecast.com / cau-ca.com tables, then a clearly-labelled estimate
 - Accurate high/low times with parabolic refinement; chart and table share one datum
 - Interactive 24h tide chart with drag-to-pan
@@ -64,9 +65,17 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 - Cloud cover, temperature, humidity, visibility
 - +/-12h scrollable time window
 
+### 📅 Upcoming Sky Events
+- Next 12 months for the selected location: meteor shower peaks, full and new moons,
+  lunar and solar eclipses, planet oppositions and Mercury/Venus greatest elongations
+- Local date and time, moon phase at each shower peak, and whether the event is visible from there
+- Computed in the browser with [astronomy-engine](https://github.com/cosinekitty/astronomy) (MIT, vendored in `lib/`);
+  meteor shower peaks (solar longitude) and rates from the
+  [IMO Meteor Shower Calendar](https://www.imo.net/resources/calendar/)
+
 ## Tech Stack
 
-- **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM)
+- **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM), astronomy-engine
 - **Backend**: Python HTTP server, Fly.io deployment
 - **APIs**: Open-Meteo (weather, marine/tide), OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
 
@@ -74,4 +83,10 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 
 ```bash
 flyctl deploy
+```
+
+Optional: enable TidesAtlas tides (the key stays on the server)
+
+```bash
+flyctl secrets set TIDESATLAS_API_KEY=your_key
 ```

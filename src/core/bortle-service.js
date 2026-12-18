@@ -1,7 +1,21 @@
 /**
  * Fetch Bortle scale from the backend scraper (clearoutside.com)
  */
-export async function estimateBortleClass(lat, lon) {
+const _bortleCache = new Map(); // "lat,lon" (≈1 km grid) -> Promise<number>
+
+/** Bortle class barely changes over a kilometre and never within a session: memoise it. */
+export function estimateBortleClass(lat, lon) {
+  const key = `${(+lat).toFixed(2)},${(+lon).toFixed(2)}`;
+  let p = _bortleCache.get(key);
+  if (!p) {
+    p = fetchBortleClass(lat, lon);
+    _bortleCache.set(key, p);
+    if (_bortleCache.size > 500) _bortleCache.delete(_bortleCache.keys().next().value);
+  }
+  return p;
+}
+
+async function fetchBortleClass(lat, lon) {
   try {
     const res = await fetch(`/api/bortle?lat=${lat}&lon=${lon}`);
     if (res.ok) {
@@ -48,11 +62,11 @@ function estimateFallbackBortle(lat, lon) {
     { lat: 20.8648, lon: 106.6835, pop: 2000000 }, // Hai Phong
     { lat: 10.0371, lon: 105.7883, pop: 1500000 }, // Can Tho
     { lat: 10.9574, lon: 106.8427, pop: 1000000 }, // Bien Hoa
-    { lat: 12.2388, lon: 109.1967, pop: 500000 },  // Nha Trang
-    { lat: 16.4637, lon: 107.5909, pop: 450000 },  // Hue
-    { lat: 10.3460, lon: 107.0843, pop: 500000 },  // Vung Tau
-    { lat: 11.9404, lon: 108.4583, pop: 400000 },  // Dalat
-    { lat: 12.6667, lon: 108.0500, pop: 400000 },  // Buon Ma Thuot
+    { lat: 12.2388, lon: 109.1967, pop: 500000 }, // Nha Trang
+    { lat: 16.4637, lon: 107.5909, pop: 450000 }, // Hue
+    { lat: 10.346, lon: 107.0843, pop: 500000 }, // Vung Tau
+    { lat: 11.9404, lon: 108.4583, pop: 400000 }, // Dalat
+    { lat: 12.6667, lon: 108.05, pop: 400000 }, // Buon Ma Thuot
   ];
 
   let maxBortle = 1;

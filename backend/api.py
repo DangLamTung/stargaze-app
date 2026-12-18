@@ -6,6 +6,7 @@ import math
 import os
 import ssl
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -13,7 +14,7 @@ from PIL import Image
 
 from .bortle import get_bortle_class, bortle_to_sqm
 from .tasks import send_email_alert
-from .utils import geonames_cities, haversine, tile_cache
+from .utils import BoundedCache, geonames_cities, haversine, tile_cache
 
 
 def handle_api_bortle_logic(lat, lon):
@@ -204,11 +205,34 @@ def handle_api_satellite_cloud_logic(lat, lon):
         return {"error": f"Satellite analysis failed: {e}"}
 
 
+# Satellite images refresh every ~10 min, but every page load (and every
+# favourite check) used to download them again. Cache bytes per image URL.
+_SAT_IMAGE_TTL = 600
+_SAT_TIMES_TTL = 300
+_sat_cache = {}  # key -> (fetched_at, value)
+
+
+def _sat_cached(key, ttl, loader):
+    now = time.time()
+    hit = _sat_cache.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    value = loader()
+    if value is not None:
+        if len(_sat_cache) > 256:
+            _sat_cache.clear()
+        _sat_cache[key] = (now, value)
+    return value
+
+
 def _fetch_himawari_tile(lat, lon, ssl_ctx):
     """Fetch a Himawari-8 tile for the given coordinates."""
-    req = urllib.request.Request(HIMAWARI_TIMES_URL)
-    with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
-        times = json.loads(resp.read())
+    def load_times():
+        req = urllib.request.Request(HIMAWARI_TIMES_URL)
+        with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
+            return json.loads(resp.read()) or None
+
+    times = _sat_cached("himawari-times", _SAT_TIMES_TTL, load_times)
     if not times:
         return None
     latest = times[-1]
@@ -217,16 +241,23 @@ def _fetch_himawari_tile(lat, lon, ssl_ctx):
         basetime=latest["basetime"], validtime=latest["validtime"],
         z=SATELLITE_ZOOM, x=x, y=y,
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
-    with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-        return resp.read()
+
+    def load_tile():
+        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
+        with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+            return resp.read()
+
+    return _sat_cached(url, _SAT_IMAGE_TTL, load_tile)
 
 
 def _fetch_goes_full_disk(url, ssl_ctx):
     """Fetch the latest GOES full-disk IR image (1808x1808, ~200KB)."""
-    req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
-    with urllib.request.urlopen(req, timeout=30, context=ssl_ctx) as resp:
-        return resp.read()
+    def load():
+        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
+        with urllib.request.urlopen(req, timeout=30, context=ssl_ctx) as resp:
+            return resp.read()
+
+    return _sat_cached(url, _SAT_IMAGE_TTL, load)
 
 
 def handle_api_tile_logic(path):
@@ -724,10 +755,19 @@ def handle_api_tide_curve(path):
         lat, lon, station_override
     )
 
-    # Primary: Open-Meteo hourly sea level -> smooth 15-minute curve.
-    series = _fetch_openmeteo_tide(qlat, qlon)
+    # Primary (when a key is set): TidesAtlas station/FES2022 predictions.
+    ta, ta_at_spot = _tidesatlas_for(lat, lon, qlat, qlon, distance, station_override)
+    if ta:
+        payload = {
+            "points": _cosine_curve([(t.timestamp(), h) for t, h, _ in ta["extremes"]], days),
+        }
+        payload.update(_tidesatlas_meta(ta, ta_at_spot, lat, lon, station_name, distance))
+        return payload
+
+    # Next: Open-Meteo hourly sea level -> smooth 15-minute curve.
+    series, at_spot = _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override)
     if series:
-        datum = _tide_datum(series)
+        datum = _tide_datum(series, max_range)
         now = dt_mod.datetime.now(dt_mod.timezone.utc)
         points = []
         step_h = 0.25
@@ -740,53 +780,41 @@ def handle_api_tide_curve(path):
                     "height": round(height, 3),
                 }
             )
-        return {"points": points, "source": "open-meteo", "stationName": station_name}
+        return {
+            "points": points,
+            "source": "open-meteo",
+            "stationName": None if at_spot else station_name,
+            "atSpot": at_spot,
+        }
 
     # Fallback: tides scraped from tide-forecast.com / cau-ca.com
     tides, scraped_name, scraped_distance, source = _get_real_tide_data(
         qlat, qlon, station_name or station_override
     )
     if not tides:
-        return {"points": [], "source": "none"}
+        est = _harmonic_series(qlat, qlon, regime, max_range)
+        if not est:
+            return {"points": [], "source": "none"}
+        now = dt_mod.datetime.now(dt_mod.timezone.utc)
+        series, _ = est
+        points = []
+        for i in range(int(days * 24 / 0.25) + 1):
+            point_time = now + dt_mod.timedelta(hours=i * 0.25)
+            points.append(
+                {
+                    "time": point_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "height": round(_interp_hourly_tide(series, point_time), 3),
+                }
+            )
+        return {"points": points, "source": "harmonic (estimated)", "stationName": station_name}
 
     # Smooth (cosine) interpolation between known extremes. The old linear
     # interpolation produced a triangular wave and disagreed with the table.
-    now = dt_mod.datetime.now(dt_mod.timezone.utc)
-    extremes = []
-    for t in tides:
-        ts = dt_mod.datetime.fromisoformat(t["time"].replace("Z", "+00:00")).timestamp()
-        extremes.append((ts, t["height"]))
-    extremes.sort(key=lambda e: e[0])
-
-    def _height_at(target_ts):
-        before = after = None
-        for ts, h in extremes:
-            if ts <= target_ts:
-                before = (ts, h)
-            if ts >= target_ts and after is None:
-                after = (ts, h)
-        if before and after:
-            if before[0] == after[0]:
-                return after[1]
-            frac = (target_ts - before[0]) / (after[0] - before[0])
-            frac = 0.5 - 0.5 * math.cos(math.pi * frac)
-            return before[1] + (after[1] - before[1]) * frac
-        if before:
-            return before[1]
-        if after:
-            return after[1]
-        return 0.0
-
-    points = []
-    step_h = 0.25
-    for i in range(int(days * 24 / step_h) + 1):
-        point_time = now + dt_mod.timedelta(hours=i * step_h)
-        points.append(
-            {
-                "time": point_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "height": round(_height_at(point_time.timestamp()), 3),
-            }
-        )
+    extremes = [
+        (dt_mod.datetime.fromisoformat(t["time"].replace("Z", "+00:00")).timestamp(), t["height"])
+        for t in tides
+    ]
+    points = _cosine_curve(extremes, days)
     return {"points": points, "source": source or "none", "stationName": scraped_name}
 
 
@@ -949,14 +977,14 @@ VN_TIDE_STATIONS = [
 ]
 
 # Cache for scraped tide data: {url: (timestamp, tides_list)}
-_tf_cache = {}
+_tf_cache = BoundedCache(64)
 
 # ─── Primary tide source: Open-Meteo Marine (Copernicus sea-level model) ───
 # Hourly `sea_level_height_msl` gives a real, globally gridded tidal signal
 # (no API key). It replaces both the unreliable scraping of tide tables and the
 # fake "harmonic" estimate that used to power /api/tide.
 OM_MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
-_om_tide_cache = {}  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
+_om_tide_cache = BoundedCache(256)  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
 _om_tide_ttl = 1800  # 30 min
 
 
@@ -1058,9 +1086,40 @@ def _fetch_openmeteo_tide(lat, lon):
     return series
 
 
-def _tide_datum(series):
-    """Approximate chart datum: the lowest water level in the fetched window."""
-    return min(h for _, h in series)
+# A place closer than this to a reference station is treated as coastal, and the
+# sea-level model is read at the place itself rather than at the station.
+_AT_SPOT_MAX_KM = 60
+
+
+def _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override=None):
+    """Sea-level series for a request: at the chosen spot when it is on the
+    coast, otherwise at the reference station. Returns (series, at_spot).
+
+    Places such as Hòn Đỏ (Ninh Thuận) have no station of their own; they used
+    to get the curve of the nearest station (Cam Ranh), tens of km away. The
+    model is global, so the spot itself is tried first; a land cell returns no
+    data and the station is used instead."""
+    if not station_override and distance is not None and 0 < distance <= _AT_SPOT_MAX_KM:
+        series = _fetch_openmeteo_tide(lat, lon)
+        if series:
+            return series, True
+    return _fetch_openmeteo_tide(qlat, qlon), False
+
+
+def _tide_datum(series, max_range=None):
+    """Reference level that heights are measured from (an approximate chart datum).
+
+    The lowest level of the fetched window moves as the window slides between
+    spring and neap tides, so the same tide used to be shown with a different
+    height from one day to the next. With a known station we use a fixed level
+    instead: mean sea level minus half the station's spring range (roughly the
+    lowest spring low water). The window minimum is kept only as a floor so
+    heights do not go below zero, and for places without a station."""
+    lowest = min(h for _, h in series)
+    if not max_range:
+        return lowest
+    mean = sum(h for _, h in series) / len(series)
+    return min(mean - max_range / 2.0, lowest)
 
 
 def _interp_hourly_tide(series, target_dt):
@@ -1179,12 +1238,11 @@ def _significant_extrema(extrema, min_amplitude=0.01):
     return result
 
 
-def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_range):
+def _openmeteo_tide_result(series, at_spot, days, station_name, distance, regime, max_range):
     """Build the /api/tide payload from the Open-Meteo marine model."""
-    series = _fetch_openmeteo_tide(lat, lon)
     if not series:
         return None
-    datum = _tide_datum(series)
+    datum = _tide_datum(series, max_range)
     extrema = _significant_extrema(_hourly_extrema(series))
     now = dt_mod.datetime.now(dt_mod.timezone.utc)
     start = now - dt_mod.timedelta(hours=12)
@@ -1205,18 +1263,204 @@ def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_r
     return {
         "tides": tides,
         "source": "open-meteo",
-        "stationName": station_name,
-        "stationDistance": distance,
+        # Read at the chosen spot: no borrowed station name or distance to show.
+        "stationName": None if at_spot else station_name,
+        "stationDistance": None if at_spot else distance,
+        "atSpot": at_spot,
         "regime": regime,
         "maxRange": max_range,
         "usingConstants": False,
     }
 
 
+# ── TidesAtlas (optional primary source) ─────────────────────────────────────
+# Harmonic predictions from calibrated tide stations (TICON-4) within 50 km, or
+# the FES2022 tide model at the exact point. Used first when TIDESATLAS_API_KEY
+# is set; without a key the app behaves as before (Open-Meteo first).
+# The free plan allows 25 requests a day, so results are cached per place and
+# per day, and quota or key errors pause the source instead of retrying.
+TIDESATLAS_URL = "https://tidesatlas.com/api/v1/tides"
+_ta_cache = BoundedCache(256)  # {(lat, lon, start_date): (fetched_at, result or None)}
+_ta_ttl = 12 * 3600
+_ta_paused_until = 0.0
+
+
+def _tidesatlas_key():
+    return os.environ.get("TIDESATLAS_API_KEY", "").strip()
+
+
+def _fetch_tidesatlas(lat, lon):
+    """High/low tides from TidesAtlas for yesterday through the next 8 days.
+
+    Returns {"extremes": [(utc_datetime, height_m, "high"|"low"), ...],
+             "port": name or None, "portLat", "portLon", "dataSource"} or None.
+    Heights are metres above Lowest Astronomical Tide (TidesAtlas default).
+    """
+    global _ta_paused_until
+    key = _tidesatlas_key()
+    if not key:
+        return None
+    now_ts = time_mod.time()
+    if now_ts < _ta_paused_until:
+        return None
+
+    start = (dt_mod.datetime.now(dt_mod.timezone.utc) - dt_mod.timedelta(days=1)).date()
+    cache_key = (round(lat, 3), round(lon, 3), start.isoformat())
+    cached = _ta_cache.get(cache_key)
+    if cached and now_ts - cached[0] < _ta_ttl:
+        return cached[1]
+
+    params = urllib.parse.urlencode(
+        {"lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "date": start.isoformat(), "days": "9", "format": "json"}
+    )
+    req = urllib.request.Request(
+        f"{TIDESATLAS_URL}?{params}",
+        headers={"X-API-Key": key, "User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            # Daily quota or rate limit: pause until the server says, at least 10 min.
+            try:
+                wait = int(e.headers.get("Retry-After") or 3600)
+            except ValueError:
+                wait = 3600
+            _ta_paused_until = now_ts + max(600, min(wait, 24 * 3600))
+        elif e.code in (401, 403):
+            _ta_paused_until = now_ts + 6 * 3600  # bad or expired key
+        elif e.code in (404, 422):
+            _ta_cache[cache_key] = (now_ts, None)  # point on land / no data
+        print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): HTTP {e.code}")
+        return None
+    except Exception as e:
+        print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
+        return None
+
+    extremes = []
+    for item in data.get("extremes") or []:
+        try:
+            t = dt_mod.datetime.fromisoformat(str(item["datetime"]).replace("Z", "+00:00"))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=dt_mod.timezone.utc)
+            kind = item.get("type")
+            if kind not in ("high", "low"):
+                continue
+            extremes.append((t.astimezone(dt_mod.timezone.utc), float(item["height_m"]), kind))
+        except (KeyError, TypeError, ValueError):
+            continue
+    extremes.sort(key=lambda e: e[0])
+    if len(extremes) < 2:
+        _ta_cache[cache_key] = (now_ts, None)
+        return None
+
+    port = data.get("port") if isinstance(data.get("port"), dict) else {}
+    result = {
+        "extremes": extremes,
+        "port": port.get("name"),
+        "portLat": port.get("lat"),
+        "portLon": port.get("lon"),
+        "dataSource": data.get("data_source"),
+    }
+    _ta_cache[cache_key] = (now_ts, result)
+    return result
+
+
+def _tidesatlas_for(lat, lon, qlat, qlon, distance, station_override=None):
+    """TidesAtlas data for a request, read at a coastal spot itself when it is
+    near a station (like Open-Meteo), else at the reference station.
+    Returns (result, at_spot)."""
+    if not _tidesatlas_key():
+        return None, False
+    if not station_override and distance is not None and 0 < distance <= _AT_SPOT_MAX_KM:
+        # ~5 km grid so nearby spots share one request of the daily quota.
+        res = _fetch_tidesatlas(round(lat / 0.05) * 0.05, round(lon / 0.05) * 0.05)
+        if res:
+            return res, True
+    return _fetch_tidesatlas(qlat, qlon), False
+
+
+def _tidesatlas_meta(res, at_spot, lat, lon, station_name, distance):
+    """Station fields for the payload. stationName stays one of our own stations
+    (it drives the station picker); the provider's station goes in providerStation."""
+    provider_distance = None
+    if res.get("portLat") is not None and res.get("portLon") is not None:
+        try:
+            provider_distance = round(haversine(lat, lon, float(res["portLat"]), float(res["portLon"])))
+        except (TypeError, ValueError):
+            provider_distance = None
+    return {
+        "source": "tidesatlas",
+        "dataSource": res.get("dataSource"),
+        "providerStation": res.get("port"),
+        "providerStationDistance": provider_distance,
+        "stationName": None if at_spot else station_name,
+        "stationDistance": None if at_spot else distance,
+        "atSpot": at_spot,
+    }
+
+
+def _tidesatlas_tide_result(res, at_spot, lat, lon, days, station_name, distance, regime, max_range):
+    """Build the /api/tide payload from TidesAtlas extremes."""
+    if not res:
+        return None
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    start = now - dt_mod.timedelta(hours=12)
+    end = now + dt_mod.timedelta(hours=days * 24)
+    tides = [
+        {"time": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "height": round(h, 2), "type": kind}
+        for t, h, kind in res["extremes"]
+        if start <= t <= end
+    ]
+    if not tides:
+        return None
+    payload = {"tides": tides, "regime": regime, "maxRange": max_range, "usingConstants": False}
+    payload.update(_tidesatlas_meta(res, at_spot, lat, lon, station_name, distance))
+    return payload
+
+
+def _cosine_curve(extremes, days, step_h=0.25):
+    """15-minute curve from (epoch_seconds, height) extremes, joined with
+    half-cosines so it matches the high/low table exactly."""
+    extremes = sorted(extremes, key=lambda e: e[0])
+
+    def _height_at(target_ts):
+        before = after = None
+        for ts, h in extremes:
+            if ts <= target_ts:
+                before = (ts, h)
+            if ts >= target_ts and after is None:
+                after = (ts, h)
+        if before and after:
+            if before[0] == after[0]:
+                return after[1]
+            frac = (target_ts - before[0]) / (after[0] - before[0])
+            frac = 0.5 - 0.5 * math.cos(math.pi * frac)
+            return before[1] + (after[1] - before[1]) * frac
+        if before:
+            return before[1]
+        if after:
+            return after[1]
+        return 0.0
+
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    points = []
+    for i in range(int(days * 24 / step_h) + 1):
+        point_time = now + dt_mod.timedelta(hours=i * step_h)
+        points.append(
+            {
+                "time": point_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "height": round(_height_at(point_time.timestamp()), 3),
+            }
+        )
+    return points
+
+
 def _get_tf_station(station_name=None):
     """Look up a tide-forecast station by name. Returns TF_STATIONS entry or None."""
     if not station_name:
-        return None
+        return None, None
     # Try exact match first, then partial match
     if station_name in TF_STATIONS:
         return station_name, TF_STATIONS[station_name]
@@ -1363,66 +1607,57 @@ def _scrape_cauca_tide(station_name):
         print(f"Cau-ca scrape error ({station_name}): {e}")
         return None, None
 
-    # Each day has a table with rows: time (e.g. "5:18h"), height (e.g. "1.8 m"), coeff
-    # Parse all tidal entries
-    tides = []
-    # Find all tide rows: time like "5:18h" and height like "1.8 m"
+    # Each day has a heading such as "257 Thứ bảy" (day of year + weekday)
+    # followed by a table of rows: time (e.g. "5:18h"), height (e.g. "1.8 m").
     pattern = re.compile(r'(\d{1,2}):(\d{2})h\s*</td>\s*<td[^>]*>\s*([\d.]+)\s*m', re.IGNORECASE)
-    matches = pattern.findall(html)
-    
-    if not matches:
+    rows = list(pattern.finditer(html))
+    if not rows:
         print(f"Cau-ca: no tide data found for {station_name}")
         return None, None
 
-    # The date context: find the first day's date
-    # Look for date pattern like "257 Thứ bảy" near tide table
-    date_pattern = re.compile(r'(\d{1,3})\s+(Thứ\s+\w+).*?Thủy\s+Triều', re.IGNORECASE | re.DOTALL)
-    date_matches = date_pattern.findall(html)
-    
-    # Simpler: find all date headings
-    day_headers = re.findall(r'(\d{1,3})\s+(Thứ\s+\w+)', html)
-    
-    # Compute base date from current year and day-of-year
+    # Sunday is "Chủ nhật", not "Thứ ..."; the old pattern skipped it, so every
+    # row after a Sunday was filed under the wrong day. Rows are now matched to
+    # the nearest heading before them, so days with 3 or 4 tides (mixed
+    # regime) no longer shift the following days either.
+    headings = [
+        (m.start(), int(m.group(1)))
+        for m in re.finditer(r'(\d{1,3})\s+(?:Thứ\s+\w+|Chủ\s+nhật)', html, re.IGNORECASE)
+        if 1 <= int(m.group(1)) <= 366
+    ]
+
     now_dt = dt_mod.datetime.now()
     current_year = now_dt.year
-    
+
+    def _day_for(pos):
+        doy = None
+        for hpos, hdoy in headings:
+            if hpos < pos:
+                doy = hdoy
+            else:
+                break
+        if doy is None:
+            return dt_mod.datetime(now_dt.year, now_dt.month, now_dt.day)
+        d = dt_mod.datetime(current_year, 1, 1) + dt_mod.timedelta(days=doy - 1)
+        # Late December pages list early-January days: those belong to next year.
+        if (now_dt - d).days > 180:
+            d = dt_mod.datetime(current_year + 1, 1, 1) + dt_mod.timedelta(days=doy - 1)
+        return d
+
     tides = []
-    day_index = 0
-    entries_per_day = len(matches) // max(len(day_headers), 1)
-    if entries_per_day < 2:
-        entries_per_day = 2  # Typically 2 per day (high + low)
-    
-    for i, m in enumerate(matches):
-        hour = int(m[0])
-        minute = int(m[1])
-        height = float(m[2])
-        
-        # Determine which day this entry belongs to
-        day_i = i // entries_per_day
-        if day_i < len(day_headers):
-            day_of_year = int(day_headers[day_i][0])
-            # Compute actual date from day-of-year
-            try:
-                d = dt_mod.datetime(current_year, 1, 1) + dt_mod.timedelta(days=day_of_year - 1)
-            except:
-                d = now_dt + dt_mod.timedelta(days=day_i)
-        else:
-            d = now_dt + dt_mod.timedelta(days=day_i)
-        
-        local_time = dt_mod.datetime(d.year, d.month, d.day, hour, minute)
+    for m in rows:
+        d = _day_for(m.start())
+        local_time = dt_mod.datetime(d.year, d.month, d.day, int(m.group(1)), int(m.group(2)))
         utc_time = local_time - dt_mod.timedelta(hours=7)
-        
-        tides.append({
-            "time": utc_time.isoformat() + "Z",
-            "height": height,
-        })
-    
-    # Extrema alternate by definition (high, low, high, low...). The old code
-    # assumed the first row of the page is always a high, which is not true.
-    if tides:
-        first_type = "high" if len(tides) < 2 or tides[0]["height"] >= tides[1]["height"] else "low"
-        for i, t in enumerate(tides):
-            t["type"] = first_type if i % 2 == 0 else ("low" if first_type == "high" else "high")
+        tides.append({"time": utc_time.strftime("%Y-%m-%dT%H:%M:%SZ"), "height": float(m.group(3))})
+    tides.sort(key=lambda t: t["time"])
+
+    # High or low by comparing with the neighbouring entries, instead of
+    # assuming the table strictly alternates from its first row.
+    for i, t in enumerate(tides):
+        prev_h = tides[i - 1]["height"] if i > 0 else None
+        next_h = tides[i + 1]["height"] if i + 1 < len(tides) else None
+        neighbours = [h for h in (prev_h, next_h) if h is not None]
+        t["type"] = "high" if neighbours and all(t["height"] >= h for h in neighbours) else "low"
 
     if tides:
         _tf_cache[url] = (now, tides)
@@ -1463,7 +1698,7 @@ def _get_real_tide_data(lat, lon, station_override=None):
 
 
 def handle_api_tide_logic(path):
-    """Tide extremes: Open-Meteo Marine model first, then scraped tables,
+    """Tide extremes: TidesAtlas (with a key), then the Open-Meteo Marine model, then scraped tables,
     then an explicitly-labelled harmonic estimate.
     Returns { tides: [...], source: ..., ... }
     """
@@ -1481,14 +1716,23 @@ def handle_api_tide_logic(path):
         lat, lon, station_override
     )
 
-    # 1) Open-Meteo Marine (Copernicus sea-level model) — real data.
+    # 1) TidesAtlas (only when TIDESATLAS_API_KEY is set).
+    ta, ta_at_spot = _tidesatlas_for(lat, lon, qlat, qlon, distance, station_override)
+    result = _tidesatlas_tide_result(
+        ta, ta_at_spot, lat, lon, days, station_name, distance, regime, max_range
+    )
+    if result:
+        return result
+
+    # 2) Open-Meteo Marine (Copernicus sea-level model) — real data.
+    series, at_spot = _openmeteo_series_for(lat, lon, qlat, qlon, distance, station_override)
     result = _openmeteo_tide_result(
-        qlat, qlon, days, station_name, distance, regime, max_range
+        series, at_spot, days, station_name, distance, regime, max_range
     )
     if result and result.get("tides"):
         return result
 
-    # 2) Scraped tide tables (tide-forecast.com, then cau-ca.com).
+    # 3) Scraped tide tables (tide-forecast.com, then cau-ca.com).
     now = dt_mod.datetime.now(dt_mod.timezone.utc)
     start = now - dt_mod.timedelta(hours=12)
     end = now + dt_mod.timedelta(hours=days * 24)
@@ -1516,7 +1760,7 @@ def handle_api_tide_logic(path):
                 "usingConstants": False,
             }
 
-    # 3) Last resort: simplified harmonic estimate (clearly labelled as such).
+    # 4) Last resort: simplified harmonic estimate (clearly labelled as such).
     resolved = {
         "name": station_name,
         "lat": qlat,
@@ -1531,78 +1775,115 @@ def handle_api_tide_logic(path):
     return {"tides": [], "source": "none"}
 
 
-def _harmonic_fallback(lat, lon, days, station_override=None, resolved=None):
-    """Approximate harmonic tide estimate used only when every real source fails.
+# Relative weight of the semidiurnal and diurnal parts of the equilibrium tide
+# for each regime (Vietnam: diurnal in the Gulf of Tonkin, mixed in the centre
+# and the Gulf of Thailand, semidiurnal around Vung Tau).
+_REGIME_WEIGHTS = {
+    "diurnal": (0.25, 1.6),
+    "mixed": (0.8, 1.0),
+    "semidiurnal": (1.0, 0.25),
+}
 
-    M2/S2/K1/O1 are approximated from the Moon's phase and approximate lunar
-    transit time. `maxRange` is the peak-to-trough spring range, so constituent
-    amplitudes sum to maxRange/2 (the old code summed to maxRange and doubled
-    every height range)."""
+
+def _equilibrium_tide(t, lon, w_semi, w_diur):
+    """Unscaled equilibrium tide at UTC datetime t and longitude lon (degrees).
+
+    Uses low-precision positions of the Moon and the Sun (errors of a degree or
+    so), so the timing follows the real lunar day (high water ~50 min later each
+    day), springs/neaps follow the Moon's phase and distance, and diurnal tides
+    follow the Moon's declination."""
+    d = (t - dt_mod.datetime(2000, 1, 1, 12, tzinfo=dt_mod.timezone.utc)).total_seconds() / 86400.0
+    rad = math.radians
+    eps = rad(23.439)
+    # Moon (mean elements + main periodic terms)
+    lm = 218.316 + 13.176396 * d
+    mm = rad(134.963 + 13.064993 * d)
+    fm = rad(93.272 + 13.229350 * d)
+    lam_m = rad(lm + 6.289 * math.sin(mm))
+    beta_m = rad(5.128 * math.sin(fm))
+    # Sun
+    ms = rad(357.529 + 0.98560028 * d)
+    lam_s = rad(280.459 + 0.98564736 * d + 1.915 * math.sin(ms))
+
+    def ra_dec(lam, beta):
+        x = math.cos(beta) * math.cos(lam)
+        y = math.cos(eps) * math.cos(beta) * math.sin(lam) - math.sin(eps) * math.sin(beta)
+        z = math.sin(eps) * math.cos(beta) * math.sin(lam) + math.cos(eps) * math.sin(beta)
+        return math.atan2(y, x), math.asin(z)
+
+    gmst = rad((280.46061837 + 360.98564736629 * d) % 360.0)
+    total = 0.0
+    for lam, beta, weight in (
+        (lam_m, beta_m, (1.0 + 0.0549 * math.cos(mm)) ** 3),
+        (lam_s, 0.0, 0.46 * (1.0 + 0.0167 * math.cos(ms)) ** 3),
+    ):
+        ra, dec = ra_dec(lam, beta)
+        hour_angle = gmst + rad(lon) - ra
+        semi = math.cos(dec) ** 2 * math.cos(2 * hour_angle)
+        diur = math.sin(2 * dec) * math.cos(hour_angle)
+        total += weight * (w_semi * semi + w_diur * diur)
+    return total
+
+
+def _harmonic_series(lat, lon, regime=None, max_range=None, hours=24 * 9, step_h=0.5):
+    """Estimated tide series [(utc_datetime, height_above_datum), ...] starting
+    one day ago, plus the station dict used. Heights are scaled so the range over
+    the coming month equals the station's spring range. Returns None when no
+    tide station is close enough to borrow a regime and range from."""
     station = None
-    station_dist = None
-    regime = None
-    max_range = None
+    if not regime or not max_range:
+        station, _ = _get_nearest_vn_station(lat, lon, 300)
+        if not station:
+            return None
+        regime, max_range = station["regime"], station["maxRange"]
+    w_semi, w_diur = _REGIME_WEIGHTS.get(regime, _REGIME_WEIGHTS["mixed"])
+    now = dt_mod.datetime.now(dt_mod.timezone.utc).replace(minute=0, second=0, microsecond=0)
+    t0 = now - dt_mod.timedelta(hours=24)
+
+    # Scale on a 30-day hourly window so spring tides reach max_range.
+    month = [_equilibrium_tide(t0 + dt_mod.timedelta(hours=i), lon, w_semi, w_diur) for i in range(24 * 30)]
+    lo, hi = min(month), max(month)
+    if hi - lo <= 0:
+        return None
+    scale = max_range / (hi - lo)
+    series = []
+    for i in range(int(hours / step_h) + 1):
+        t = t0 + dt_mod.timedelta(hours=i * step_h)
+        series.append((t, (_equilibrium_tide(t, lon, w_semi, w_diur) - lo) * scale))
+    return series, station
+
+
+def _harmonic_fallback(lat, lon, days, station_override=None, resolved=None):
+    """Estimated tide table, used only when every real source fails.
+
+    Equilibrium tide from the Moon and Sun positions, shaped by the station's
+    regime and spring range. It follows the lunar day, spring/neap and the
+    Moon's declination, but it does not know each port's lag behind the Moon
+    (often a few hours), so times are approximate and the result is labelled
+    as estimated. The old model repeated the same times every day and jumped
+    at local midnight."""
+    regime = max_range = station = station_dist = None
     if resolved:
         regime = resolved.get("regime")
         max_range = resolved.get("maxRange")
         station = resolved
         station_dist = resolved.get("stationDistance")
-    if not regime or not max_range:
-        nearest, dist = _get_nearest_vn_station(lat, lon, 300)
-        if not nearest:
-            return {"tides": [], "source": "none"}
+    est = _harmonic_series(lat, lon, regime, max_range)
+    if not est:
+        return {"tides": [], "source": "none"}
+    series, nearest = est
+    if nearest:
         station = nearest
-        station_dist = dist
-        regime = nearest["regime"]
-        max_range = nearest["maxRange"]
+        station_dist = haversine(lat, lon, nearest["lat"], nearest["lon"])
+        regime, max_range = nearest["regime"], nearest["maxRange"]
 
     now = dt_mod.datetime.now(dt_mod.timezone.utc)
-    ref_new_moon = dt_mod.datetime(2000, 1, 6, 18, 14, tzinfo=dt_mod.timezone.utc)
-    moon_age_days = ((now - ref_new_moon).total_seconds() / 86400) % 29.530588853
-    moon_phase = moon_age_days / 29.530588853
-    # Approximate local solar hour of lunar transit: new moon transits ~noon,
-    # and the transit advances ~50 min per day.
-    transit_hour = (12.0 + 24.0 * moon_age_days / 29.530588853) % 24.0
-    spring_factor = 0.78 + 0.22 * math.cos(4 * math.pi * moon_phase)
-    lon_offset_h = lon / 15.0
-    half_range = max_range / 2.0
-
-    step_h = 0.25
-    total_h = days * 24 + 24
-    series = []
-    for i in range(int(total_h / step_h) + 1):
-        offset_h = i * step_h - 12
-        target = now + dt_mod.timedelta(hours=offset_h)
-        local_h = (target.hour + target.minute / 60 + target.second / 3600 + lon_offset_h) % 24
-        m2 = math.cos(2 * math.pi * (local_h - transit_hour) / 12.4206)
-        s2 = math.cos(2 * math.pi * (local_h - 12.0) / 12.0)
-        diurnal = math.cos(2 * math.pi * (local_h - transit_hour) / 24.84)
-        if regime == "diurnal":
-            h = half_range * (0.8 * diurnal + 0.2 * m2)
-        elif regime == "semidiurnal":
-            h = half_range * (0.75 * m2 + 0.25 * s2)
-        else:
-            h = half_range * (0.35 * m2 + 0.2 * s2 + 0.45 * diurnal)
-        series.append((target, h * spring_factor))
-
-    extrema = _significant_extrema(_hourly_extrema(series))
+    start = now - dt_mod.timedelta(hours=12)
+    end = now + dt_mod.timedelta(hours=days * 24)
     tides = []
-    for t, h, kind in extrema:
-        tides.append(
-            {
-                "time": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "height": round(h, 2),
-                "type": kind,
-            }
-        )
-
-    # Normalize heights to be non-negative (approx. chart datum).
-    if tides:
-        mn = min(t["height"] for t in tides)
-        if mn < 0:
-            shift = abs(mn) + 0.05
-            for t in tides:
-                t["height"] = round(t["height"] + shift, 2)
+    for t, h, kind in _significant_extrema(_hourly_extrema(series)):
+        if start <= t <= end:
+            tides.append({"time": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "height": round(h, 2), "type": kind})
 
     return {
         "tides": tides,
@@ -1612,7 +1893,7 @@ def _harmonic_fallback(lat, lon, days, station_override=None, resolved=None):
         "regime": regime,
         "maxRange": max_range,
         "usingConstants": False,
-    }  
+    }
 
 
 def _get_tide_regime_info(lat, lon):

@@ -32,7 +32,7 @@
   color: #e2e8f0;
   font-size: 16px;
   font-weight: 700;
-  font-family: 'Outfit', monospace;
+  font-family: 'Outfit', 'Inter', system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
   text-align: center;
   line-height: 1.2;

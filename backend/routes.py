@@ -312,12 +312,17 @@ ROUTES = [
 
 
 def find_route(path, method):
-    """Find matching route handler for path+method. Returns handler or None."""
+    """Find the most specific matching route for path+method. Returns handler or None."""
+    best = None
+    best_len = -1
     for prefix, handler, methods in ROUTES:
-        if method in methods:
-            if prefix == "/ar":
-                if path == "/ar" or path.startswith("/ar?") or path.startswith("/ar/"):
-                    return handler
-            elif path.startswith(prefix):
-                return handler
-    return None
+        if method not in methods:
+            continue
+        if prefix == "/ar":
+            matched = path == "/ar" or path.startswith("/ar?") or path.startswith("/ar/")
+        else:
+            matched = path.startswith(prefix)
+        if matched and len(prefix) > best_len:
+            best = handler
+            best_len = len(prefix)
+    return best

@@ -1,8 +1,8 @@
 /**
- * TideService — Tide prediction using harmonic estimation + backend API.
+ * TideService — Tide prediction backed by /api/tide (Open-Meteo Marine model).
  *
- * Harmonic model based on primary tidal constituents:
- *   M2 (12.42h), S2 (12.00h), K1 (23.93h), O1 (25.82h)
+ * The local harmonic model is only a last-resort fallback when the backend is
+ * unreachable. It uses approximate M2/S2/K1/O1 phases anchored to lunar transit.
  *
  * Vietnam's coast has three tidal regimes:
  *   North (Gulf of Tonkin): Diurnal — 1 high, 1 low per day
@@ -94,6 +94,12 @@ function isNearWater(lat, lon) {
 }
 
 // ─── Harmonic Tide Computation ───
+// NOTE: This is only a clearly-labelled last-resort estimate. The backend
+// uses Open-Meteo Marine (Copernicus sea-level model) as the primary source.
+// The old implementation used `moonPhase * 24` as a sine phase offset, which
+// had no physical meaning and made the timing arbitrary; it also doubled the
+// height range (amplitudes summed to maxRange, giving ±maxRange). Both are
+// fixed here.
 
 function computeHarmonicTides(lat, lon, date, days) {
   var info = getNearestStation(lat, lon);
@@ -102,57 +108,66 @@ function computeHarmonicTides(lat, lon, date, days) {
   var regime = info.station.regime;
   var maxRange = info.station.maxRange;
   var moon = getMoonPhase(date);
-  // Spring/neap modulation: 1.0 at spring (new/full), 0.5 at neap (quarter)
-  var springFactor = 0.75 + 0.25 * Math.cos(4 * Math.PI * moon.phase);
+  // Spring/neap modulation: 1.0 at spring (new/full), 0.56 at neap (quarter)
+  var springFactor = 0.78 + 0.22 * Math.cos(4 * Math.PI * moon.phase);
+  // Approximate local solar hour of lunar transit: new moon transits ~noon
+  // and the transit advances ~50 min per day.
+  var transitHour = (12 + (24 * moon.ageDays) / 29.530588853) % 24;
+  var lonOffsetH = lon / 15;
+  var halfRange = maxRange / 2;
 
-  var tides = [];
   var stepH = 0.25; // 15-minute resolution
-  var totalH = days * 24 + 12; // extra buffer for finding edges
-  var lunarOffset = moon.phase * 24;
-
-  // Generate water level curve
+  var totalH = days * 24 + 24; // extra buffer for finding edges
   var curve = [];
+
   for (var i = 0; i <= totalH / stepH; i++) {
-    var t = i * stepH - 6;
-    curve.push({ t: t, h: tideHeight(t, lunarOffset, regime, maxRange, springFactor) });
+    var t = i * stepH - 12; // hours relative to the reference date
+    var target = new Date(date.getTime() + t * 3600000);
+    var localH = (target.getUTCHours() + target.getUTCMinutes() / 60 + target.getUTCSeconds() / 3600 + lonOffsetH) % 24;
+    var h = tideHeight(localH, transitHour, regime, halfRange);
+    curve.push({ t: t, h: h * springFactor });
   }
 
-  // Find extrema — threshold at 2% of spring-adjusted max range
-  var dynThreshold = maxRange * springFactor * 0.02;
+  // Detect all local extrema, then drop sub-centimetre noise.
+  var raw = [];
   for (var j = 1; j < curve.length - 1; j++) {
     var prev = curve[j - 1].h,
       curr = curve[j].h,
       next = curve[j + 1].h;
-
-    if (curr > prev && curr > next && curr > dynThreshold) {
-      tides.push({
-        time: new Date(date.getTime() + curve[j].t * 3600000),
-        height: Math.round(curr * 100) / 100,
-        type: 'high',
-      });
-    } else if (curr < prev && curr < next && curr < -dynThreshold) {
-      tides.push({
-        time: new Date(date.getTime() + curve[j].t * 3600000),
-        height: Math.round(curr * 100) / 100,
-        type: 'low',
-      });
+    if (curr > prev && curr > next) raw.push({ t: curve[j].t, h: curr, type: 'high' });
+    else if (curr < prev && curr < next) raw.push({ t: curve[j].t, h: curr, type: 'low' });
+  }
+  var significant = [];
+  for (var k = 0; k < raw.length; k++) {
+    var e = raw[k];
+    if (significant.length === 0) {
+      significant.push(e);
+      continue;
+    }
+    var last = significant[significant.length - 1];
+    if (e.type !== last.type) {
+      if (Math.abs(e.h - last.h) < 0.01) continue;
+      significant.push(e);
+    } else if ((e.type === 'high' && e.h > last.h) || (e.type === 'low' && e.h < last.h)) {
+      significant[significant.length - 1] = e;
     }
   }
 
-  // Deduplicate (min 2.5h between same-type events)
-  tides.sort(function (a, b) {
-    return a.time - b.time;
-  });
-  var filtered = [];
-  for (var k = 0; k < tides.length; k++) {
-    if (filtered.length === 0 || tides[k].time - filtered[filtered.length - 1].time > 2.5 * 3600000) {
-      filtered.push(tides[k]);
-    }
-  }
+  var tides = significant
+    .filter(function (e) {
+      return e.t >= -12 && e.t <= days * 24;
+    })
+    .map(function (e) {
+      return {
+        time: new Date(date.getTime() + e.t * 3600000),
+        height: Math.round(e.h * 100) / 100,
+        type: e.type,
+      };
+    });
 
   return {
-    tides: filtered,
-    source: 'harmonic',
+    tides: tides,
+    source: 'harmonic (estimated)',
     stationName: info.station.name,
     stationDistance: info.distanceKm,
     regime: regime,
@@ -160,33 +175,21 @@ function computeHarmonicTides(lat, lon, date, days) {
   };
 }
 
-function tideHeight(t, lunarOffset, regime, maxRange, springFactor) {
+function tideHeight(localH, transitHour, regime, halfRange) {
+  // M2 (12.42h lunar semidiurnal) and S2 (12.00h solar semidiurnal) are
+  // anchored to the Moon's transit; the diurnal component uses the lunar day.
+  var m2 = Math.cos(((localH - transitHour) / 12.4206) * 2 * Math.PI);
+  var s2 = Math.cos(((localH - 12) / 12.0) * 2 * Math.PI);
+  var diur = Math.cos(((localH - transitHour) / 24.84) * 2 * Math.PI);
   var h = 0;
   if (regime === 'diurnal') {
-    // K1 (23.93h) + O1 (25.82h): sum amplitude = maxRange at spring
-    var k1 = maxRange * 0.55,
-      o1 = maxRange * 0.45;
-    h =
-      k1 * Math.cos(((t - lunarOffset) / 23.93447) * 2 * Math.PI) +
-      o1 * Math.cos(((t - lunarOffset - 3) / 25.81934) * 2 * Math.PI);
+    h = halfRange * (0.8 * diur + 0.2 * m2);
   } else if (regime === 'semidiurnal') {
-    // M2 (12.42h) + S2 (12.00h): sum amplitude = maxRange at spring
-    var m2 = maxRange * 0.65,
-      s2 = maxRange * 0.35;
-    h = m2 * Math.cos(((t - lunarOffset) / 12.4206012) * 2 * Math.PI) + s2 * Math.cos(((t - 12) / 12) * 2 * Math.PI);
+    h = halfRange * (0.75 * m2 + 0.25 * s2);
   } else {
-    var m2a = maxRange * 0.35,
-      s2a = maxRange * 0.2;
-    var semi =
-      m2a * Math.cos(((t - lunarOffset) / 12.4206012) * 2 * Math.PI) + s2a * Math.cos(((t - 12) / 12) * 2 * Math.PI);
-    var k1a = maxRange * 0.25,
-      o1a = maxRange * 0.2;
-    var diur =
-      k1a * Math.cos(((t - lunarOffset) / 23.93447) * 2 * Math.PI) +
-      o1a * Math.cos(((t - lunarOffset - 3) / 25.81934) * 2 * Math.PI);
-    h = semi + diur;
+    h = halfRange * (0.35 * m2 + 0.2 * s2 + 0.45 * diur);
   }
-  return h * springFactor;
+  return h;
 }
 
 // ─── Public API ───
@@ -219,6 +222,9 @@ export async function getTideExtremes(lat, lon, date, days, stationName) {
         });
         return data;
       }
+      // Backend reachable but has no tide data for this location (inland, or
+      // all upstream sources failed). Do not fabricate a harmonic tide.
+      if (data && data.source) return { tides: [], source: data.source };
     }
   } catch (e) {
     console.warn('Backend tide API unavailable, using local harmonic:', e.message);

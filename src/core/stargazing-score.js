@@ -167,16 +167,22 @@ export function calculateHourlyScore(hourData, moonPhase, bortleClass = 5) {
     totalScore = Math.min(totalScore, 35);
   }
 
-  // Rain + thick cloud = game over
+  // Rain + thick cloud = game over. Observed precipitation (mm) is the most
+  // direct signal — it must never be scored as a clear sky.
   const precip = hourData.precipProbability ?? 0;
-  if (precip > 60 && cloudPct > 50) {
+  const rainMm = hourData.precipitation ?? 0;
+  if (rainMm >= 0.5) {
+    totalScore = 1;
+  } else if (precip > 60 && cloudPct > 50) {
     totalScore = 1;
   } else if (precip > 40 && cloudPct > 70) {
     totalScore = 1;
   }
 
-  // Clear skies should not be dragged down by model rain probability alone
-  if (hourData.cloudCover != null && hourData.cloudCover <= 15) {
+  // Clear skies should not be dragged down by model rain probability alone —
+  // but never apply the clear-sky boost while it is actually raining.
+  const rainingNow = rainMm >= 0.2 || precip >= 70;
+  if (!rainingNow && hourData.cloudCover != null && hourData.cloudCover <= 15) {
     const clearBase =
       scores.cloudCover * WEIGHTS.cloudCover +
       scores.moonPhase * WEIGHTS.moonPhase +
@@ -197,6 +203,13 @@ export function calculateHourlyScore(hourData, moonPhase, bortleClass = 5) {
  * Bias-correct model cloud forecast using actual observed cloud cover.
  * If satellite/METAR says 5% but the model says 100% now,
  * shift ALL future hours down by ~95% so the forecast tracks reality.
+ *
+ * IMPORTANT: this must never erase rain. A single optimistic "observed" reading
+ * (IR satellites cannot see warm tropical rain clouds; an airport can be clear
+ * between showers) used to drag a rainy forecast down to clear for 72h. So:
+ *   1. We never bias DOWNWARD at all — clearing is trusted for the now-cast, but
+ *      only rain/cloud going up is a reliable signal to propagate.
+ *   2. Any hour with actual precipitation is floored at high cloud cover.
  */
 function applyCloudBias(hourly, observedPct) {
   if (observedPct == null || !hourly?.length) return hourly;
@@ -216,14 +229,26 @@ function applyCloudBias(hourly, observedPct) {
   const bias = observedPct - modelNow.cloudCover;
   if (Math.abs(bias) < 15) return hourly; // skip if model is close enough
 
+  // Never propagate an optimistic reading across the whole forecast — only a
+  // worsening (more cloud than the model) is a safe correction. A rainy hour
+  // must never be bias-corrected into looking clear.
+  const safeBias = Math.max(0, bias);
+
   // Decay bias over time — bias matters most for near-term, less for day 7
   const biasDecayHours = 72; // bias fully decays after 72 hours
   return hourly.map(h => {
     if (h.cloudCover == null) return h;
     const hoursAhead = Math.max(0, (h.time.getTime() - now) / 3600000);
     const decay = Math.max(0, 1 - hoursAhead / biasDecayHours);
-    const corrected = h.cloudCover + bias * decay;
-    return { ...h, cloudCover: Math.round(Math.max(0, Math.min(100, corrected))) };
+
+    // An hour that is actually precipitating cannot be "clear", regardless of
+    // what any single observation claims.
+    const raining = (h.precipitation ?? 0) >= 0.2 || (h.precipProbability ?? 0) >= 70;
+
+    let value = h.cloudCover + safeBias * decay;
+    value = Math.round(Math.max(0, Math.min(100, value)));
+    if (raining) value = Math.max(value, 90);
+    return { ...h, cloudCover: value };
   });
 }
 

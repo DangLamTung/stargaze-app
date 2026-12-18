@@ -134,6 +134,9 @@ export function getNowScore(weatherData, bortleClass = 7) {
     if (cur.visibility != null) hourData.visibility = cur.visibility;
     if (cur.windSpeed != null) hourData.windSpeed = cur.windSpeed;
     if (cur.cloudBaseFt != null) hourData.cloudBaseFt = cur.cloudBaseFt;
+    // Live precipitation matters as much as cloud cover — a rainy sky is never clear.
+    if (cur.precipitation != null) hourData.precipitation = cur.precipitation;
+    if (cur.weatherCode != null) hourData.weatherCode = cur.weatherCode;
   }
 
   // Derive moon phase from today's daily entry

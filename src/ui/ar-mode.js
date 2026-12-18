@@ -13,6 +13,7 @@ import { arLensController } from './ar/ARLensController.js';
 import { arTimeTransport } from './ar/ARTimeTransport.js';
 import { arSkyMaskController } from './ar/ARSkyMaskController.js';
 import { arCameraSettings } from './ar/ARCameraSettings.js';
+import { arAlignController } from './ar/ARAlignController.js';
 
 let arActive = false;
 let videoEl = null;
@@ -112,6 +113,8 @@ export async function startARMode(latitude, longitude, onStop, _motionAlreadyGra
 
     // Init AR Components
     arBortleBadge.init(preset => applyBortlePreset(preset));
+    arAlignController.init();
+    arAlignController.maybeShowHint();
 
     // Close & Capture button bindings
     setupActionButtons();
@@ -140,6 +143,11 @@ function setupActionButtons() {
     calibrateBtn.onclick = () => orientationAdapter.resetHeadingOffset();
   }
 
+  const alignBtn = document.getElementById('ar-align-btn');
+  if (alignBtn) {
+    alignBtn.onclick = () => arAlignController.open();
+  }
+
   const bortleBtn = document.getElementById('ar-bortle-btn');
   if (bortleBtn) {
     bortleBtn.onclick = () => {
@@ -161,6 +169,7 @@ export function stopARMode() {
   arActive = false;
   cameraManager.stopCamera(videoEl);
   orientationAdapter.stop();
+  arAlignController.destroy();
   arTimeTransport.stopAnim();
 
   if (overlayEl) overlayEl.classList.add('hidden');

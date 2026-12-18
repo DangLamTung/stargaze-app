@@ -1,16 +1,19 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <title>Stellarium AR — Standalone Sky View</title>
-    
+    <title>StarGaze AR — Standalone Sky View</title>
+
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
 
     <!-- Application Styles -->
     <link rel="stylesheet" href="src/styles/main.css" />
@@ -18,7 +21,8 @@
     <link rel="stylesheet" href="src/styles/ar-time.css" />
 
     <style>
-      html, body {
+      html,
+      body {
         margin: 0;
         padding: 0;
         width: 100%;
@@ -26,9 +30,13 @@
         overflow: hidden;
         background: #020618;
         color: #f8fafc;
-        font-family: 'Inter', system-ui, -apple-system, sans-serif;
+        font-family:
+          'Inter',
+          system-ui,
+          -apple-system,
+          sans-serif;
       }
-      
+
       .ar-standalone-header {
         position: absolute;
         top: 12px;
@@ -97,9 +105,7 @@
   <body>
     <!-- Top Header -->
     <div class="ar-standalone-header">
-      <a href="index.html" class="btn-back-main" id="ar-back-btn">
-        <span>←</span> Back to StarGaze
-      </a>
+      <a href="index.html" class="btn-back-main" id="ar-back-btn"> <span>←</span> Back to StarGaze </a>
       <div class="ar-location-tag">
         <span id="ar-loc-icon">📍</span>
         <span id="ar-loc-name">Locating...</span>
@@ -152,14 +158,14 @@
         <!-- Controls: sliders + toggles -->
         <div class="ar-controls" id="ar-controls">
           <button class="ar-controls-toggle" id="ar-controls-toggle" title="Hide controls">▲</button>
-          
+
           <!-- Sky opacity -->
           <div class="ar-slider-row">
             <label>Sky</label>
             <input type="range" id="ar-opacity" min="5" max="100" value="92" />
             <span class="ar-ctrl-val" id="ar-opacity-val">92%</span>
           </div>
-          
+
           <!-- Sky brightness boost -->
           <div class="ar-slider-row">
             <label>Glow</label>
@@ -298,6 +304,13 @@
         <!-- Action buttons -->
         <button class="ar-close-btn" id="ar-close-btn" title="Close AR">✕</button>
         <button class="ar-calibrate-btn" id="ar-calibrate-btn" title="Calibrate heading">🧭</button>
+        <button
+          class="ar-align-trigger"
+          id="ar-align-btn"
+          title="Align phone sensors — guided up / down / left / right"
+        >
+          🎯
+        </button>
         <button class="ar-capture-btn" id="ar-capture-btn" title="Capture sky photo">📸</button>
         <button class="ar-cam-settings-btn" id="ar-cam-settings-btn" title="Camera: exposure, ISO, WB, zoom">⚙</button>
 
@@ -354,7 +367,69 @@
           </div>
         </div>
 
-        <div id="ar-debug" style="position: absolute; bottom: 8px; left: 8px; font-size: 10px; color: rgba(255,255,255,0.7); z-index: 10; pointer-events: none;"></div>
+        <!-- Sensor alignment wizard -->
+        <div class="ar-align-overlay hidden" id="ar-align-overlay">
+          <div class="ar-align-backdrop"></div>
+          <div class="ar-align-card" role="dialog" aria-modal="true" aria-labelledby="ar-align-title">
+            <div class="ar-align-header">
+              <span class="ar-align-icon" id="ar-align-icon">🎯</span>
+              <div class="ar-align-headings">
+                <div class="ar-align-title" id="ar-align-title">Align phone sensors</div>
+                <div class="ar-align-step-label" id="ar-align-step-label">Step 1 of 5</div>
+              </div>
+              <button class="ar-align-close" id="ar-align-close" title="Close">✕</button>
+            </div>
+            <div class="ar-align-progress">
+              <div class="ar-align-progress-bar" id="ar-align-progress-bar"></div>
+            </div>
+            <div class="ar-align-instruction" id="ar-align-instruction">Hold the phone upright</div>
+            <div class="ar-align-hint" id="ar-align-hint"></div>
+            <div class="ar-align-direction hidden" id="ar-align-direction">
+              <span class="ar-align-direction-label">Which way are you facing?</span>
+              <div class="ar-align-direction-row" id="ar-align-direction-row">
+                <button class="ar-align-dir" data-dir="0">N</button>
+                <button class="ar-align-dir" data-dir="90">E</button>
+                <button class="ar-align-dir" data-dir="180">S</button>
+                <button class="ar-align-dir" data-dir="270">W</button>
+                <button class="ar-align-dir active" data-dir="">Skip</button>
+              </div>
+            </div>
+            <div class="ar-align-readout">
+              <span>α <b id="ar-align-alpha">--</b></span>
+              <span>β <b id="ar-align-beta">--</b></span>
+              <span>γ <b id="ar-align-gamma">--</b></span>
+            </div>
+            <div class="ar-align-steady"><div class="ar-align-steady-bar" id="ar-align-steady-bar"></div></div>
+            <div class="ar-align-status" id="ar-align-status">Waiting for sensors…</div>
+            <div class="ar-align-result hidden" id="ar-align-result"></div>
+            <div class="ar-align-actions">
+              <button class="ar-align-btn-secondary" id="ar-align-back">Back</button>
+              <button class="ar-align-btn-primary" id="ar-align-record">Record pose</button>
+              <button class="ar-align-btn-secondary hidden" id="ar-align-retry">Retry</button>
+              <button class="ar-align-btn-primary hidden" id="ar-align-apply">Apply</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- First-run alignment hint -->
+        <div class="ar-align-banner hidden" id="ar-align-banner">
+          <span>🎯 Some phones report roll/pitch/yaw differently. Align yours for a correct sky overlay.</span>
+          <button id="ar-align-banner-start">Align</button>
+          <button class="ar-align-banner-dismiss" id="ar-align-banner-dismiss" title="Dismiss">✕</button>
+        </div>
+
+        <div
+          id="ar-debug"
+          style="
+            position: absolute;
+            bottom: 8px;
+            left: 8px;
+            font-size: 10px;
+            color: rgba(255, 255, 255, 0.7);
+            z-index: 10;
+            pointer-events: none;
+          "
+        ></div>
       </div>
     </div>
 

@@ -134,10 +134,13 @@ export async function renderTidePanel(lat, lon) {
       .join('');
 
     if (src) {
-      let sourceName = data.source;
+      let sourceName;
       if (data.usingConstants) sourceName = 'Published harmonic constants (VN Marine Center)';
-      else if (sourceName === 'stormglass') sourceName = 'StormGlass API';
-      else sourceName = 'Harmonic model (estimated)';
+      else if (data.source === 'open-meteo') sourceName = 'Open-Meteo Marine (Copernicus model, ~chart datum)';
+      else if (data.source === 'tide-forecast.com') sourceName = 'tide-forecast.com';
+      else if (data.source === 'cau-ca.com') sourceName = 'cau-ca.com (Vietnam tide tables)';
+      else if (data.source && data.source.indexOf('harmonic') === 0) sourceName = 'Harmonic model (estimated)';
+      else sourceName = data.source || 'Unknown';
       src.textContent = 'Source: ' + sourceName;
     }
     if (stn && data.stationName)
@@ -158,7 +161,7 @@ function updateTideStatus(tides) {
   let prev, next;
   for (let i = 0; i < tides.length; i++) {
     if (new Date(tides[i].time) > now) {
-      prev = tides[i - 1] || tides[tides.length - 1];
+      prev = i > 0 ? tides[i - 1] : null;
       next = tides[i];
       break;
     }
@@ -168,14 +171,39 @@ function updateTideStatus(tides) {
     next = tides[tides.length - 1];
   }
 
+  if (next) {
+    const nextTime = new Date(next.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (nextLabel)
+      nextLabel.innerHTML =
+        (next.type === 'high' ? '🔺' : '🔻') +
+        ' <b>' +
+        next.type.toUpperCase() +
+        ' ' +
+        next.height.toFixed(1) +
+        'm</b> <span style="color:#94a3b8;font-size:10px">at ' +
+        nextTime +
+        '</span>';
+  }
+
   if (prev && next) {
     const falling = prev.type === 'high' && next.type === 'low';
     const icon = falling ? '↘' : '↗';
     const label = falling ? 'Falling' : 'Rising';
     const minToNext = Math.round((new Date(next.time) - now) / 60000);
     const h = minToNext >= 60 ? Math.floor(minToNext / 60) + 'h ' + (minToNext % 60) + 'm' : minToNext + 'm';
-    const curH = prev.height != null ? prev.height.toFixed(1) : '--';
-    const nextTime = new Date(next.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    // Current water level: cosine-interpolate between the surrounding
+    // extremes. The old code displayed the *previous extreme* height as if it
+    // were the current height.
+    let curH = '--';
+    if (prev.height != null && next.height != null) {
+      const t0 = new Date(prev.time).getTime();
+      const t1 = new Date(next.time).getTime();
+      if (t1 > t0) {
+        const f = Math.max(0, Math.min(1, (now.getTime() - t0) / (t1 - t0)));
+        const eased = 0.5 - 0.5 * Math.cos(Math.PI * f);
+        curH = (prev.height + (next.height - prev.height) * eased).toFixed(1);
+      }
+    }
     if (nowLabel)
       nowLabel.innerHTML =
         icon +
@@ -187,16 +215,6 @@ function updateTideStatus(tides) {
         next.type.toUpperCase() +
         ' ' +
         h +
-        '</span>';
-    if (nextLabel)
-      nextLabel.innerHTML =
-        (next.type === 'high' ? '🔺' : '🔻') +
-        ' <b>' +
-        next.type.toUpperCase() +
-        ' ' +
-        next.height.toFixed(1) +
-        'm</b> <span style="color:#94a3b8;font-size:10px">at ' +
-        nextTime +
         '</span>';
   }
 
@@ -284,8 +302,14 @@ function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
   const pad = { top: 20, right: 40, bottom: 28, left: 42 };
   const pw = W - pad.left - pad.right,
     ph = H - pad.top - pad.bottom;
-  maxH = Math.ceil(maxH * 2) / 2 || 1;
-  minH = 0;
+  // Use the actual data range so negative (below-MSL) heights are not clipped.
+  maxH = Math.ceil(maxH * 2) / 2;
+  minH = Math.floor(minH * 2) / 2;
+  if (!isFinite(maxH) || !isFinite(minH)) {
+    maxH = 1;
+    minH = 0;
+  }
+  if (maxH - minH < 0.5) maxH = minH + 0.5;
 
   const x = t => pad.left + ((t - winStart) / (winEnd - winStart)) * pw;
   const y = h => pad.top + ph - ((h - minH) / (maxH - minH)) * ph;

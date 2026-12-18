@@ -265,6 +265,8 @@ function patchCurrentConditions(parsed, patch) {
   if (patch.humidity != null) slot.humidity = patch.humidity;
   if (patch.windSpeed != null) slot.windSpeed = patch.windSpeed;
   if (patch.visibility != null) slot.visibility = patch.visibility;
+  if (patch.precipitation != null) slot.precipitation = patch.precipitation;
+  if (patch.weatherCode != null) slot.weatherCode = patch.weatherCode;
 
   if (!parsed.current) {
     parsed.current = { ...slot, time: new Date() };
@@ -277,6 +279,8 @@ function patchCurrentConditions(parsed, patch) {
   if (patch.humidity != null) parsed.current.humidity = patch.humidity;
   if (patch.windSpeed != null) parsed.current.windSpeed = patch.windSpeed;
   if (patch.visibility != null) parsed.current.visibility = patch.visibility;
+  if (patch.precipitation != null) parsed.current.precipitation = patch.precipitation;
+  if (patch.weatherCode != null) parsed.current.weatherCode = patch.weatherCode;
   if (patch.allCloudSources) parsed.current.allCloudSources = patch.allCloudSources;
   if (patch.cloudBaseFt != null) parsed.current.cloudBaseFt = patch.cloudBaseFt;
 }
@@ -315,6 +319,8 @@ function buildLivePatch(satData, metarData, weatherapiData, owmData, metNoData, 
       visibility: parsed.current.visibility,
       windSpeed: parsed.current.windSpeed,
       temperature: parsed.current.temperature,
+      precipitation: parsed.current.precipitation,
+      weatherCode: parsed.current.weatherCode,
     };
   }
 
@@ -363,6 +369,25 @@ function buildLivePatch(satData, metarData, weatherapiData, owmData, metNoData, 
     }
   }
 
+  // ─── Active-rain override ───
+  // Warm tropical convective rain is frequently under-reported by cloud
+  // products (IR satellite can't see it; some models under-report total cloud).
+  // If any live source reports meaningful precipitation, the sky is overcast —
+  // never "clear". This is what made rainy Đà Lạt nights read as clear skies.
+  const precipValues = chain.map(s => s.data.precipitation).filter(v => v != null && !isNaN(v));
+  const maxPrecip = precipValues.length ? Math.max(...precipValues) : null;
+  const rainingNow = maxPrecip != null && maxPrecip >= 0.2;
+  if (rainingNow && (cloudCover == null || cloudCover < 90)) {
+    cloudCover = Math.max(cloudCover ?? 0, 92);
+  }
+
+  // Keep the weather code consistent with observed rain so the UI never shows
+  // a "Clear sky" icon while it is actually raining.
+  let weatherCode = first('weatherCode');
+  if (rainingNow && (weatherCode == null || weatherCode <= 3)) {
+    weatherCode = 63; // moderate rain
+  }
+
   // Collect all source cloud values for consensus display
   const allSources = {};
   for (const s of chain) {
@@ -380,6 +405,8 @@ function buildLivePatch(satData, metarData, weatherapiData, owmData, metNoData, 
     humidity: first('humidity'),
     windSpeed: first('windSpeed'),
     visibility: first('visibility'),
+    precipitation: maxPrecip,
+    weatherCode,
     source: chain[0].label,
     allCloudSources: allSources,
     cloudBaseFt: first('cloudBaseFt'), // from METAR when available
@@ -657,7 +684,11 @@ export async function getWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf
     // Blend multiple forecast sources into Open-Meteo hourly data
     blendForecastClouds(parsed.hourly, metNoForecast, wapiForecast, windyForecast);
 
-    // Ensure windyData is available for consensus bar
+    // If Windy's "current" endpoint failed but the Windy timeseries is
+    // available, derive the snapshot from the timeseries — that is still real
+    // Windy data. Never fabricate a "windy" entry from another model, which
+    // would mislabel Open-Meteo data as Windy in the consensus bar and hide
+    // the fact that Windy was actually unavailable.
     if (!windyData && windyForecast?.length) {
       const nowTs = Date.now();
       let best = null;
@@ -675,32 +706,11 @@ export async function getWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf
           cloudCoverLow: best.cloudCoverLow,
           cloudCoverMid: best.cloudCoverMid,
           cloudCoverHigh: best.cloudCoverHigh,
+          convectiveClouds: best.convectiveClouds ?? null,
           temperature: best.temperature,
           windSpeed: best.windSpeed,
           humidity: best.humidity,
-        };
-      }
-    }
-    if (!windyData && parsed.hourly?.length) {
-      const nowTs = Date.now();
-      let best = null;
-      let bestDiff = Infinity;
-      for (const h of parsed.hourly) {
-        const d = Math.abs(h.time.getTime() - nowTs);
-        if (d < bestDiff) {
-          bestDiff = d;
-          best = h;
-        }
-      }
-      if (best && best.cloudCover != null) {
-        windyData = {
-          cloudCover: best.cloudCover,
-          cloudCoverLow: best.cloudCoverLow,
-          cloudCoverMid: best.cloudCoverMid,
-          cloudCoverHigh: best.cloudCoverHigh,
-          temperature: best.temperature,
-          windSpeed: best.windSpeed,
-          humidity: best.humidity,
+          precipitation: best.precip ?? null,
         };
       }
     }

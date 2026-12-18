@@ -62,7 +62,7 @@
       <div id="map-windy-hud" class="map-windy-hud hidden">
         <span class="windy-hud-icon">💨</span>
         <span id="windy-hud-text">Wind: -- km/h · Clouds: --%</span>
-        <span class="windy-hud-badge">🌀 Windy ECMWF</span>
+        <span class="windy-hud-badge">🌀 Windy</span>
       </div>
     </div>
 
@@ -276,6 +276,51 @@
                 >
               </div>
               <input type="range" id="lp-opacity-slider" min="0" max="1" step="0.05" value="0.55" style="width: 100%" />
+              <div
+                id="bortle-scale-legend"
+                style="
+                  margin-top: 0.5rem;
+                  padding: 6px 8px;
+                  background: rgba(0, 0, 0, 0.35);
+                  border-radius: 6px;
+                  border: 1px solid rgba(255, 255, 255, 0.08);
+                "
+              >
+                <div
+                  style="
+                    display: flex;
+                    justify-content: space-between;
+                    font-size: 9px;
+                    font-weight: 600;
+                    color: #94a3b8;
+                    margin-bottom: 3px;
+                  "
+                >
+                  <span style="color: #60a5fa">B1 Dark</span>
+                  <span style="color: #4ade80">B4 Rural</span>
+                  <span style="color: #facc15">B5 Suburb</span>
+                  <span style="color: #f87171">B7 Transition</span>
+                  <span style="color: #e879f9">B8-9 City</span>
+                </div>
+                <div
+                  style="
+                    height: 6px;
+                    border-radius: 3px;
+                    background: linear-gradient(
+                      to right,
+                      #001f54 0%,
+                      #0077b6 15%,
+                      #00b4d8 28%,
+                      #2e8a00 42%,
+                      #eab308 58%,
+                      #ea580c 72%,
+                      #dc2626 84%,
+                      #d946ef 94%,
+                      #f8fafc 100%
+                    );
+                  "
+                ></div>
+              </div>
             </div>
           </div>
 
@@ -531,12 +576,7 @@
             </div>
             <div id="score-cards" class="score-cards"></div>
             <div id="forecast-extend-footer" class="forecast-extend-footer">
-              <button
-                id="forecast-extend-footer-btn"
-                type="button"
-                class="btn-extend-footer"
-                aria-expanded="false"
-              >
+              <button id="forecast-extend-footer-btn" type="button" class="btn-extend-footer" aria-expanded="false">
                 <span class="btn-footer-icon">✨</span>
                 <span class="btn-footer-text">Load Extended 14-Day Forecast</span>
                 <span class="btn-footer-arrow">▾</span>
@@ -983,6 +1023,7 @@
                 <div id="tide-next-label">--</div>
               </div>
               <div
+                id="tide-sea-box"
                 style="
                   flex: 1;
                   min-width: 90px;
@@ -1419,6 +1460,14 @@
         <button class="ar-close-btn" id="ar-close-btn">✕</button>
         <!-- Calibrate heading -->
         <button class="ar-calibrate-btn" id="ar-calibrate-btn" title="Calibrate heading">🧭</button>
+        <!-- Align phone sensors (roll/pitch/yaw axis mapping) -->
+        <button
+          class="ar-align-trigger"
+          id="ar-align-btn"
+          title="Align phone sensors — guided up / down / left / right"
+        >
+          🎯
+        </button>
         <!-- Capture photo -->
         <button class="ar-capture-btn" id="ar-capture-btn" title="Capture sky photo">📸</button>
         <!-- Camera settings button (top-left, below lens) -->
@@ -1474,6 +1523,55 @@
               <button class="ar-bortle-close" id="ar-bortle-close">Close</button>
             </div>
           </div>
+        </div>
+        <!-- Sensor alignment wizard -->
+        <div class="ar-align-overlay hidden" id="ar-align-overlay">
+          <div class="ar-align-backdrop"></div>
+          <div class="ar-align-card" role="dialog" aria-modal="true" aria-labelledby="ar-align-title">
+            <div class="ar-align-header">
+              <span class="ar-align-icon" id="ar-align-icon">🎯</span>
+              <div class="ar-align-headings">
+                <div class="ar-align-title" id="ar-align-title">Align phone sensors</div>
+                <div class="ar-align-step-label" id="ar-align-step-label">Step 1 of 5</div>
+              </div>
+              <button class="ar-align-close" id="ar-align-close" title="Close">✕</button>
+            </div>
+            <div class="ar-align-progress">
+              <div class="ar-align-progress-bar" id="ar-align-progress-bar"></div>
+            </div>
+            <div class="ar-align-instruction" id="ar-align-instruction">Hold the phone upright</div>
+            <div class="ar-align-hint" id="ar-align-hint"></div>
+            <div class="ar-align-direction hidden" id="ar-align-direction">
+              <span class="ar-align-direction-label">Which way are you facing?</span>
+              <div class="ar-align-direction-row" id="ar-align-direction-row">
+                <button class="ar-align-dir" data-dir="0">N</button>
+                <button class="ar-align-dir" data-dir="90">E</button>
+                <button class="ar-align-dir" data-dir="180">S</button>
+                <button class="ar-align-dir" data-dir="270">W</button>
+                <button class="ar-align-dir active" data-dir="">Skip</button>
+              </div>
+            </div>
+            <div class="ar-align-readout">
+              <span>α <b id="ar-align-alpha">--</b></span>
+              <span>β <b id="ar-align-beta">--</b></span>
+              <span>γ <b id="ar-align-gamma">--</b></span>
+            </div>
+            <div class="ar-align-steady"><div class="ar-align-steady-bar" id="ar-align-steady-bar"></div></div>
+            <div class="ar-align-status" id="ar-align-status">Waiting for sensors…</div>
+            <div class="ar-align-result hidden" id="ar-align-result"></div>
+            <div class="ar-align-actions">
+              <button class="ar-align-btn-secondary" id="ar-align-back">Back</button>
+              <button class="ar-align-btn-primary" id="ar-align-record">Record pose</button>
+              <button class="ar-align-btn-secondary hidden" id="ar-align-retry">Retry</button>
+              <button class="ar-align-btn-primary hidden" id="ar-align-apply">Apply</button>
+            </div>
+          </div>
+        </div>
+        <!-- First-run alignment hint -->
+        <div class="ar-align-banner hidden" id="ar-align-banner">
+          <span>🎯 Some phones report roll/pitch/yaw differently. Align yours for a correct sky overlay.</span>
+          <button id="ar-align-banner-start">Align</button>
+          <button class="ar-align-banner-dismiss" id="ar-align-banner-dismiss" title="Dismiss">✕</button>
         </div>
         <!-- Debug -->
         <div

@@ -24,6 +24,7 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 - Real-time augmented reality using device camera
 - Stellarium Web Engine (WASM) rendering stars, planets, constellations
 - Compass HUD with heading calibration
+- Guided sensor alignment (up / down / left / right) that learns each phone's roll/pitch/yaw axis mapping
 - Time/date transport controls with daylight slider
 - Moon phase, rise/set markers
 - Sky darkness (Bortle) estimation from camera
@@ -41,8 +42,9 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 </p>
 
 ### 🌊 Tide & Sea
-- Tide predictions from cau-ca.com (Vietnamese source)
-- Fallback to tide-forecast.com global model
+- Tide predictions from Open-Meteo Marine (`sea_level_height_msl`, Copernicus model)
+- Fallback to tide-forecast.com / cau-ca.com tables, then a clearly-labelled estimate
+- Accurate high/low times with parabolic refinement; chart and table share one datum
 - Interactive 24h tide chart with drag-to-pan
 - Sea condition (mirror/calm/choppy/rough) based on wind + tide
 
@@ -66,7 +68,7 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 
 - **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM)
 - **Backend**: Python HTTP server, Fly.io deployment
-- **APIs**: Open-Meteo, OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
+- **APIs**: Open-Meteo (weather, marine/tide), OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
 
 ## Deploy
 

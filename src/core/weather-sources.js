@@ -280,6 +280,7 @@ export async function fetchWindyCurrent(lat, lon) {
       temperature: cur.temperature ?? null,
       humidity: cur.humidity ?? null,
       windSpeed: cur.windSpeed ?? null,
+      precipitation: cur.precipitation ?? null,
       visibility: cur.visibility ?? null,
     };
   } catch (e) {

@@ -2,6 +2,12 @@
  * MapService — Leaflet map with dark tiles
  */
 
+// 1×1 fully transparent PNG. Used as `errorTileUrl` so tiles that 404, are
+// rate-limited (429) or blocked by the network render as "nothing" instead of
+// a black/broken tile that made the whole map look blacked out.
+const TRANSPARENT_TILE =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
 let map = null,
   locationMarker = null,
   bearingLine = null,
@@ -39,15 +45,15 @@ function _fetchBortleDebounced(lat, lon, bearing, dist) {
         }
         const color = b <= 3 ? '#00e676' : b <= 5 ? '#ffcc00' : '#ff5252';
         const icon = b <= 3 ? '🌟' : b <= 5 ? '🌙' : '🏙️';
-        const label = b <= 3 ? 'Pristine' : b <= 5 ? 'Suburban' : 'Urban';
+        const label = b <= 2 ? 'Dark Sky' : b <= 4 ? 'Rural' : b <= 6 ? 'Suburban' : 'City';
         const bb = Math.round(bearing);
-        var sqmStr = sqm ? ' · ' + sqm + 'm' : '';
+        const sqmStr = sqm ? ' · ' + sqm : '';
         bortleLabel.setIcon(
           L.divIcon({
             className: 'bearing-bortle-label',
             html: `<div style="background:rgba(8,14,26,0.94);color:${color};padding:4px 10px;border-radius:12px;font-size:10px;font-weight:600;letter-spacing:0.5px;border:1px solid ${color}33;white-space:nowrap;backdrop-filter:blur(8px);">${icon} B${b} ${label}${sqmStr} · ${bb}°</div>`,
-            iconSize: [135, 24],
-            iconAnchor: [68, 32],
+            iconSize: [145, 24],
+            iconAnchor: [72, 32],
           }),
         );
       })
@@ -90,10 +96,13 @@ export function initMap(containerId) {
   const basemap = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     maxZoom: 19,
+    errorTileUrl: TRANSPARENT_TILE,
   }).addTo(map);
 
   // Store active basemap layer for switching later
   map._activeBasemap = basemap;
+
+  _installMapMaintenance(map);
 
   setLightPollutionLayer('viirs'); // Default: show light pollution overlay
 
@@ -148,6 +157,52 @@ function drawSovereigntyOverlays(map) {
   L.circle([10.0, 114.0], { radius: 250000, color: '#ff3333', weight: 2, fillOpacity: 0.1, dashArray: '5, 5' }).addTo(
     map,
   );
+}
+
+/**
+ * Keep the map correctly sized. A stale Leaflet size is the most common cause
+ * of an all-black/blank map after the info panel, header or viewport resizes.
+ */
+function _installMapMaintenance(m) {
+  const refresh = () => {
+    if (!m) return;
+    m.invalidateSize({ animate: false });
+  };
+
+  window.addEventListener('resize', refresh);
+  window.addEventListener('orientationchange', () => setTimeout(refresh, 250));
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const el = m.getContainer();
+    if (el) {
+      const ro = new ResizeObserver(() => refresh());
+      ro.observe(el);
+    }
+  }
+
+  // Fonts / async layout settle — the container may not have its final size
+  // when the map is first created.
+  setTimeout(refresh, 300);
+  setTimeout(refresh, 1200);
+}
+
+/**
+ * Attach a failover to a basemap tile layer. Some commercial providers
+ * (Google/ESRI/CARTO) are blocked or rate-limited in certain regions, which
+ * leaves a black map. If enough tiles fail, silently fall back to OSM and keep
+ * the basemap selector in sync.
+ */
+function _wireBasemapFailover(layer, type) {
+  if (!layer || type === 'osm') return;
+  let errors = 0;
+  let failedOver = false;
+  layer.on('tileerror', () => {
+    errors += 1;
+    if (failedOver || errors < 8) return;
+    failedOver = true;
+    console.warn(`🗺️ Basemap "${type}" tiles failing — falling back to OpenStreetMap`);
+    setTimeout(() => setBasemapLayer('osm'), 400);
+  });
 }
 
 export function setLocation(lat, lon, name = '') {
@@ -329,8 +384,12 @@ export function computeBearing(lat1, lon1, lat2, lon2) {
 
 let lpLayer = null;
 let currentLpType = 'none';
-let currentLpYear = 2025;
+const currentLpYear = 2025;
 let currentLpOpacity = 0.55;
+
+export function getLightPollutionType() {
+  return currentLpType;
+}
 
 export function setBasemapLayer(type) {
   if (!map) return;
@@ -364,9 +423,20 @@ export function setBasemapLayer(type) {
     attr = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
   }
 
-  map._activeBasemap = L.tileLayer(layerUrl, { attribution: attr, maxZoom: 19 }).addTo(map);
+  map._activeBasemap = L.tileLayer(layerUrl, {
+    attribution: attr,
+    maxZoom: 19,
+    errorTileUrl: TRANSPARENT_TILE,
+  }).addTo(map);
+  _wireBasemapFailover(map._activeBasemap, type);
   // Re-add other layers on top
   if (lpLayer) lpLayer.bringToFront();
+  // Keep the selector in sync (e.g. after an automatic failover to OSM).
+  const sel = document.getElementById('basemap-select');
+  if (sel && type !== sel.value && Array.from(sel.options).some(o => o.value === type)) {
+    sel.value = type;
+  }
+  setTimeout(() => map && map.invalidateSize({ animate: false }), 100);
 }
 
 export function setLightPollutionLayer(type) {
@@ -377,22 +447,49 @@ export function setLightPollutionLayer(type) {
 
   if (type === 'none') return;
 
-  // Direct WMTS from lightpollutionmap.info — no backend proxy, much faster
-  var tileUrl =
-    'https://www.lightpollutionmap.info/geoserver/gwc/service/wmts' +
-    '?layer=PostGIS:VIIRS_' +
-    currentLpYear +
-    '&style=&tilematrixset=EPSG:900913&Service=WMTS&Request=GetTile&Version=1.0.0' +
-    '&Format=image/png&TileMatrix=EPSG:900913:{z}&TileCol={x}&TileRow={y}';
+  const isBortle = type === 'bortle';
+  // Use backend tile proxy which forwards with valid referrer and caches in memory
+  const tileUrl = `/api/tile/{z}/{x}/{y}.png?layer=${isBortle ? 'bortle' : 'viirs'}${isBortle ? '' : '&year=' + currentLpYear}`;
+  const attr = isBortle
+    ? '&copy; <a href="https://lightpollutionmap.info">World Atlas 2015 (Bortle Scale)</a>'
+    : '&copy; <a href="https://lightpollutionmap.info">VIIRS Radiance (' + currentLpYear + ')</a>';
+
   lpLayer = L.tileLayer(tileUrl, {
-    attribution:
-      '&copy; <a href="https://lightpollutionmap.info">lightpollutionmap.info (VIIRS ' + currentLpYear + ')</a>',
+    attribution: attr,
     opacity: currentLpOpacity,
     maxZoom: 19,
     maxNativeZoom: 9,
-    referrerPolicy: 'no-referrer',
-    crossOrigin: false,
+    errorTileUrl: TRANSPARENT_TILE,
   }).addTo(map);
+
+  // Automatic failover to direct WMTS if backend proxy is not accessible
+  let tileErrors = 0;
+  let fallbackAttached = false;
+  lpLayer.on('tileerror', () => {
+    tileErrors++;
+    if (!fallbackAttached && tileErrors >= 6) {
+      fallbackAttached = true;
+      console.warn('🗺️ Tile proxy unavailable, switching to direct WMTS fallback');
+      const directLayer = isBortle ? 'PostGIS:WA_2015' : 'PostGIS:VIIRS_' + currentLpYear;
+      const directUrl =
+        'https://deneb.lightpollutionmap.info/geoserver/gwc/service/wmts' +
+        '?layer=' + directLayer +
+        '&style=&tilematrixset=EPSG:900913&Service=WMTS&Request=GetTile&Version=1.0.0' +
+        '&Format=image/png&TileMatrix=EPSG:900913:{z}&TileCol={x}&TileRow={y}';
+      if (lpLayer && map.hasLayer(lpLayer)) {
+        map.removeLayer(lpLayer);
+      }
+      lpLayer = L.tileLayer(directUrl, {
+        attribution: attr,
+        opacity: currentLpOpacity,
+        maxZoom: 19,
+        maxNativeZoom: 9,
+        referrerPolicy: 'no-referrer',
+        crossOrigin: false,
+        errorTileUrl: TRANSPARENT_TILE,
+      }).addTo(map);
+    }
+  });
 }
 
 export function setLightPollutionOpacity(opacity) {

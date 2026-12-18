@@ -206,7 +206,7 @@ export function renderNowScore(state, $) {
       satellite: '🛰️ Sat',
       metar: '🛫 METAR',
       accuweather: '🌩️ Accu',
-      windy: '🌀 Windy (ECMWF)',
+      windy: '🌀 Windy',
       weatherapi: '📡 WAPI',
       owm: '📡 OWM',
       wttr: '🌐 wttr',

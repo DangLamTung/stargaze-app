@@ -5,6 +5,7 @@ import json
 import math
 import os
 import ssl
+import time
 import urllib.parse
 import urllib.request
 
@@ -235,21 +236,30 @@ def handle_api_tile_logic(path):
         z = parts[3]
         x = parts[4]
         y = parts[5].split(".")[0]
-        year = urllib.parse.parse_qs(parsed.query).get("year", ["2025"])[0]
+        params = urllib.parse.parse_qs(parsed.query)
+        layer_param = params.get("layer", ["viirs"])[0].lower()
+        year = params.get("year", ["2025"])[0]
 
-        cache_key = f"{year}_{z}_{x}_{y}"
+        wmts_layer = "PostGIS:WA_2015" if layer_param in ("bortle", "wa_2015", "wa") else f"PostGIS:VIIRS_{year}"
+        cache_key = f"{wmts_layer}_{z}_{x}_{y}"
         ssl_ctx = ssl.create_default_context()
         ssl_ctx.check_hostname = False
         ssl_ctx.verify_mode = ssl.CERT_NONE
 
         if cache_key not in tile_cache:
             url = (
-                f"https://www.lightpollutionmap.info/geoserver/gwc/service/wmts?layer=PostGIS:VIIRS_{year}"
+                f"https://deneb.lightpollutionmap.info/geoserver/gwc/service/wmts?layer={wmts_layer}"
                 f"&style=&tilematrixset=EPSG:900913&Service=WMTS&Request=GetTile&Version=1.0.0"
                 f"&Format=image/png&TileMatrix=EPSG:900913:{z}&TileCol={x}&TileRow={y}"
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=5, context=ssl_ctx) as response:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": "https://www.lightpollutionmap.info/",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as response:
                 tile_cache[cache_key] = response.read()
 
         return tile_cache[cache_key]
@@ -700,9 +710,7 @@ def handle_api_reverse_geocode_logic(path):
     return {"name": "Unknown", "country": "", "countryCode": ""}
 
 def handle_api_tide_curve(path):
-    """Return the full tide curve (15-min intervals) for chart rendering.
-    Interpolates between known tide extremes from tide-forecast.com."""
-    
+    """Return the full tide curve (15-min intervals) for chart rendering."""
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
     lat = float(qs.get("lat", ["0"])[0])
     lon = float(qs.get("lon", ["0"])[0])
@@ -710,52 +718,76 @@ def handle_api_tide_curve(path):
     station_override = qs.get("station", [None])[0]
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("Invalid coordinates")
-    days = min(days, 4)
+    days = max(1, min(days, 4))
 
-    # Get real tide extremes
-    tides, station_name, distance = _get_real_tide_data(lat, lon, station_override)
-    
+    qlat, qlon, station_name, distance, regime, max_range = _resolve_tide_location(
+        lat, lon, station_override
+    )
+
+    # Primary: Open-Meteo hourly sea level -> smooth 15-minute curve.
+    series = _fetch_openmeteo_tide(qlat, qlon)
+    if series:
+        datum = _tide_datum(series)
+        now = dt_mod.datetime.now(dt_mod.timezone.utc)
+        points = []
+        step_h = 0.25
+        for i in range(int(days * 24 / step_h) + 1):
+            point_time = now + dt_mod.timedelta(hours=i * step_h)
+            height = _interp_hourly_tide(series, point_time) - datum
+            points.append(
+                {
+                    "time": point_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "height": round(height, 3),
+                }
+            )
+        return {"points": points, "source": "open-meteo", "stationName": station_name}
+
+    # Fallback: tides scraped from tide-forecast.com / cau-ca.com
+    tides, scraped_name, scraped_distance, source = _get_real_tide_data(
+        qlat, qlon, station_name or station_override
+    )
     if not tides:
         return {"points": [], "source": "none"}
-    
-    # Generate smooth curve by interpolating between known extremes
-    now = dt_mod.datetime.utcnow()
-    points = []
-    step_h = 0.25
-    total_h = days * 24
-    
-    # Find the height at any time by linear interpolation between nearest extremes
-    def _height_at(target_time):
-        target_ts = target_time.timestamp()
+
+    # Smooth (cosine) interpolation between known extremes. The old linear
+    # interpolation produced a triangular wave and disagreed with the table.
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    extremes = []
+    for t in tides:
+        ts = dt_mod.datetime.fromisoformat(t["time"].replace("Z", "+00:00")).timestamp()
+        extremes.append((ts, t["height"]))
+    extremes.sort(key=lambda e: e[0])
+
+    def _height_at(target_ts):
         before = after = None
-        for t in tides:
-            ts = dt_mod.datetime.fromisoformat(t["time"].replace("Z", "+00:00")).timestamp()
+        for ts, h in extremes:
             if ts <= target_ts:
-                before = (ts, t["height"])
+                before = (ts, h)
             if ts >= target_ts and after is None:
-                after = (ts, t["height"])
-        
+                after = (ts, h)
         if before and after:
             if before[0] == after[0]:
                 return after[1]
             frac = (target_ts - before[0]) / (after[0] - before[0])
-            return round(before[1] + frac * (after[1] - before[1]), 3)
-        elif before:
+            frac = 0.5 - 0.5 * math.cos(math.pi * frac)
+            return before[1] + (after[1] - before[1]) * frac
+        if before:
             return before[1]
-        elif after:
+        if after:
             return after[1]
         return 0.0
-    
-    for i in range(int(total_h / step_h) + 1):
-        t = dt_mod.timedelta(hours=i * step_h)
-        point_time = now + t
-        h = _height_at(point_time)
-        points.append({
-            "time": point_time.isoformat() + "Z",
-            "height": h
-        })
-    
-    return {"points": points, "source": "cau-ca.com", "stationName": station_name}
+
+    points = []
+    step_h = 0.25
+    for i in range(int(days * 24 / step_h) + 1):
+        point_time = now + dt_mod.timedelta(hours=i * step_h)
+        points.append(
+            {
+                "time": point_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "height": round(_height_at(point_time.timestamp()), 3),
+            }
+        )
+    return {"points": points, "source": source or "none", "stationName": scraped_name}
 
 
 def handle_api_nearby_logic(path):
@@ -864,12 +896,13 @@ def handle_test_notification():
 
 
 # ─── Tide Prediction ───
-# Primary: cau-ca.com (Vietnamese tide data). Fallback: tide-forecast.com
+# Primary: Open-Meteo Marine sea-level model (see _fetch_openmeteo_tide).
+# Fallbacks: tide-forecast.com, cau-ca.com, then a labelled harmonic estimate.
 
 import re
 import time as time_mod
 
-# cau-ca.com station URLs (primary source)
+# cau-ca.com station URLs (secondary fallback source)
 CAUCA_STATIONS = {
     "Hòn Dấu (Hải Phòng)": "https://cau-ca.com/vn/hai-phong/hon-dau/forecast/tides",
     "Đà Nẵng (Tiên Sa)": "https://cau-ca.com/vn/da-nang/da-nang/forecast/tides",
@@ -878,7 +911,7 @@ CAUCA_STATIONS = {
     "Vũng Tàu": "https://cau-ca.com/vn/ba-ria-vung-tau/vung-tau/forecast/tides",
     "Phan Thiết (Mũi Né)": "https://cau-ca.com/vn/binh-thuan/phan-thiet/forecast/tides",
     "Quy Nhơn": "https://cau-ca.com/vn/binh-dinh/quy-nhon/forecast/tides",
-    "Phú Quốc": "https://cau-ca.com/vn/kien-giang/phu-quoc/forecast/tides",
+    "Phú Quốc (Dương Đông)": "https://cau-ca.com/vn/kien-giang/phu-quoc/forecast/tides",
     "Côn Đảo": "https://cau-ca.com/vn/ba-ria-vung-tau/con-dao/forecast/tides",
 }
 
@@ -890,11 +923,14 @@ TF_STATIONS = {
     "Vũng Tàu":            {"url": "/locations/Vung-Tau-Vietnam/tides/latest",  "lat": 10.35, "lon": 107.08},
 }
 
-# Vietnamese stations for UI dropdown (all coastal reference points)
+# Vietnamese stations for UI dropdown (all coastal reference points).
+# Keep this list in sync with VN_TIDE_STATIONS in src/core/tide-service.js —
+# the frontend uses the names as the `station` query parameter.
 VN_TIDE_STATIONS = [
     {"name": "Hòn Dấu (Hải Phòng)", "lat": 20.67, "lon": 106.80, "regime": "diurnal", "maxRange": 3.8},
     {"name": "Hòn Gai (Hạ Long)", "lat": 20.95, "lon": 107.08, "regime": "diurnal", "maxRange": 4.2},
     {"name": "Cửa Ông", "lat": 21.03, "lon": 107.36, "regime": "diurnal", "maxRange": 4.0},
+    {"name": "Bạch Long Vĩ", "lat": 20.13, "lon": 107.73, "regime": "diurnal", "maxRange": 3.5},
     {"name": "Sầm Sơn (Thanh Hóa)", "lat": 19.74, "lon": 105.90, "regime": "diurnal", "maxRange": 3.2},
     {"name": "Cửa Hội (Vinh)", "lat": 18.75, "lon": 105.73, "regime": "diurnal", "maxRange": 2.8},
     {"name": "Đà Nẵng (Tiên Sa)", "lat": 16.12, "lon": 108.22, "regime": "mixed", "maxRange": 1.8},
@@ -905,12 +941,276 @@ VN_TIDE_STATIONS = [
     {"name": "Phan Thiết (Mũi Né)", "lat": 10.93, "lon": 108.10, "regime": "semidiurnal", "maxRange": 2.4},
     {"name": "Vũng Tàu", "lat": 10.35, "lon": 107.08, "regime": "semidiurnal", "maxRange": 3.8},
     {"name": "Côn Đảo", "lat": 8.69, "lon": 106.61, "regime": "semidiurnal", "maxRange": 3.0},
-    {"name": "Phú Quốc", "lat": 10.22, "lon": 103.97, "regime": "mixed", "maxRange": 0.8},
-    {"name": "Cà Mau", "lat": 8.77, "lon": 105.02, "regime": "mixed", "maxRange": 1.2},
+    {"name": "Cần Giờ (TP.HCM)", "lat": 10.42, "lon": 106.88, "regime": "semidiurnal", "maxRange": 3.5},
+    {"name": "Phú Quốc (Dương Đông)", "lat": 10.22, "lon": 103.97, "regime": "mixed", "maxRange": 0.8},
+    {"name": "Hà Tiên", "lat": 10.38, "lon": 104.48, "regime": "mixed", "maxRange": 0.7},
+    {"name": "Rạch Giá", "lat": 10.02, "lon": 105.08, "regime": "mixed", "maxRange": 0.8},
+    {"name": "Cà Mau (Năm Căn)", "lat": 8.77, "lon": 105.02, "regime": "mixed", "maxRange": 1.2},
 ]
 
 # Cache for scraped tide data: {url: (timestamp, tides_list)}
 _tf_cache = {}
+
+# ─── Primary tide source: Open-Meteo Marine (Copernicus sea-level model) ───
+# Hourly `sea_level_height_msl` gives a real, globally gridded tidal signal
+# (no API key). It replaces both the unreliable scraping of tide tables and the
+# fake "harmonic" estimate that used to power /api/tide.
+OM_MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
+_om_tide_cache = {}  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
+_om_tide_ttl = 1800  # 30 min
+
+
+def _get_vn_station_by_name(name):
+    """Find a Vietnamese tide station by exact or partial name."""
+    if not name:
+        return None
+    for st in VN_TIDE_STATIONS:
+        if st["name"] == name:
+            return st
+    for st in VN_TIDE_STATIONS:
+        if st["name"].startswith(name) or name in st["name"]:
+            return st
+    return None
+
+
+def _get_nearest_vn_station(lat, lon, max_km=300):
+    best = None
+    best_dist = float("inf")
+    for st in VN_TIDE_STATIONS:
+        d = haversine(lat, lon, st["lat"], st["lon"])
+        if d < best_dist:
+            best_dist = d
+            best = st
+    if best is not None and best_dist <= max_km:
+        return best, best_dist
+    return None, best_dist
+
+
+def _resolve_tide_location(lat, lon, station_override=None):
+    """Resolve the tide query point.
+
+    Returns (query_lat, query_lon, station_name, distance_km, regime, maxRange).
+    The sea-level model is evaluated at the coast (named or nearest station),
+    not at an arbitrary inland user location.
+    """
+    station = _get_vn_station_by_name(station_override)
+    if station is None and not station_override:
+        station, _ = _get_nearest_vn_station(lat, lon, 300)
+    if station is not None:
+        distance = round(haversine(lat, lon, station["lat"], station["lon"]))
+        return (
+            station["lat"],
+            station["lon"],
+            station["name"],
+            distance,
+            station["regime"],
+            station["maxRange"],
+        )
+    return lat, lon, None, None, None, None
+
+
+def _fetch_openmeteo_tide(lat, lon):
+    """Fetch and cache hourly sea-level heights (meters, MSL) from Open-Meteo.
+
+    Returns [(datetime_utc, height), ...] or None.
+    """
+    key = (round(lat, 3), round(lon, 3))
+    now_ts = time_mod.time()
+    cached = _om_tide_cache.get(key)
+    if cached and now_ts - cached[0] < _om_tide_ttl:
+        return cached[1]
+
+    params = urllib.parse.urlencode(
+        {
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "hourly": "sea_level_height_msl",
+            "forecast_days": "8",
+            "past_days": "1",
+            "timezone": "GMT",
+        }
+    )
+    url = f"{OM_MARINE_URL}?{params}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+    except Exception as e:
+        print(f"Open-Meteo tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
+        return None
+
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    heights = hourly.get("sea_level_height_msl") or []
+    series = []
+    for ts, h in zip(times, heights):
+        if h is None:
+            continue
+        try:
+            t = dt_mod.datetime.fromisoformat(ts).replace(tzinfo=dt_mod.timezone.utc)
+        except ValueError:
+            continue
+        series.append((t, float(h)))
+
+    if len(series) < 24:
+        return None
+    _om_tide_cache[key] = (now_ts, series)
+    return series
+
+
+def _tide_datum(series):
+    """Approximate chart datum: the lowest water level in the fetched window."""
+    return min(h for _, h in series)
+
+
+def _interp_hourly_tide(series, target_dt):
+    """Smoothly interpolate an hourly (time, height) series at target_dt."""
+    if not series:
+        return 0.0
+    if target_dt <= series[0][0]:
+        return series[0][1]
+    if target_dt >= series[-1][0]:
+        return series[-1][1]
+
+    times = [s[0] for s in series]
+    lo, hi = 0, len(times) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if times[mid] <= target_dt:
+            lo = mid
+        else:
+            hi = mid
+
+    t1, y1 = series[lo]
+    t2, y2 = series[hi]
+    span = (t2 - t1).total_seconds()
+    if span <= 0:
+        return y1
+    u = (target_dt - t1).total_seconds() / span
+
+    # Fall back to linear interpolation across data gaps.
+    if span > 4500:
+        return y1 + (y2 - y1) * u
+
+    y0 = series[lo - 1][1] if lo > 0 else y1
+    y3 = series[hi + 1][1] if hi + 1 < len(series) else y2
+    return 0.5 * (
+        2 * y1
+        + (-y0 + y2) * u
+        + (2 * y0 - 5 * y1 + 4 * y2 - y3) * u * u
+        + (-y0 + 3 * y1 - 3 * y2 + y3) * u * u * u
+    )
+
+
+def _refine_extremum(p0, p1, p2):
+    """Parabolic interpolation through three hourly samples -> (time, height)."""
+    t0, y0 = p0
+    t1, y1 = p1
+    t2, y2 = p2
+    dt0 = (t1 - t0).total_seconds()
+    dt2 = (t2 - t1).total_seconds()
+    if dt0 <= 0 or dt2 <= 0:
+        return t1, y1
+    s1 = (y1 - y0) / dt0
+    s2 = (y2 - y1) / dt2
+    a = (s2 - s1) / (dt0 + dt2)
+    if a == 0:
+        return t1, y1
+    b = s2 - a * dt2
+    x = -b / (2 * a)
+    if x < -dt0 or x > dt2:
+        return t1, y1
+    h = y1 + b * x + a * x * x
+    if abs(h - y1) > 0.5:  # unphysical parabola, keep the hourly sample
+        return t1, y1
+    return t1 + dt_mod.timedelta(seconds=x), h
+
+
+def _hourly_extrema(series):
+    """Detect all local highs/lows in an hourly tide series."""
+    if len(series) < 3:
+        return []
+
+    # Merge flat runs so a turning point is the centre of the plateau.
+    compressed = []
+    i = 0
+    n = len(series)
+    while i < n:
+        j = i
+        while j + 1 < n and series[j + 1][1] == series[i][1]:
+            j += 1
+        mid = series[i][0] + (series[j][0] - series[i][0]) / 2
+        compressed.append((mid, series[i][1]))
+        i = j + 1
+
+    extrema = []
+    for k in range(1, len(compressed) - 1):
+        prev_h = compressed[k - 1][1]
+        cur_h = compressed[k][1]
+        next_h = compressed[k + 1][1]
+        if cur_h > prev_h and cur_h > next_h:
+            kind = "high"
+        elif cur_h < prev_h and cur_h < next_h:
+            kind = "low"
+        else:
+            continue
+        t, h = _refine_extremum(compressed[k - 1], compressed[k], compressed[k + 1])
+        extrema.append((t, h, kind))
+    return extrema
+
+
+def _significant_extrema(extrema, min_amplitude=0.01):
+    """Drop sub-centimetre model noise and keep alternating high/low events."""
+    result = []
+    for t, h, kind in extrema:
+        if not result:
+            result.append((t, h, kind))
+            continue
+        _, prev_h, prev_kind = result[-1]
+        if kind != prev_kind:
+            if abs(h - prev_h) < min_amplitude:
+                continue
+            result.append((t, h, kind))
+        else:
+            # The previous opposite extreme was too small and got skipped;
+            # keep the stronger of the two same-kind extremes.
+            if (kind == "high" and h > prev_h) or (kind == "low" and h < prev_h):
+                result[-1] = (t, h, kind)
+    return result
+
+
+def _openmeteo_tide_result(lat, lon, days, station_name, distance, regime, max_range):
+    """Build the /api/tide payload from the Open-Meteo marine model."""
+    series = _fetch_openmeteo_tide(lat, lon)
+    if not series:
+        return None
+    datum = _tide_datum(series)
+    extrema = _significant_extrema(_hourly_extrema(series))
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    start = now - dt_mod.timedelta(hours=12)
+    end = now + dt_mod.timedelta(hours=days * 24)
+    tides = []
+    for t, h, kind in extrema:
+        if t < start or t > end:
+            continue
+        tides.append(
+            {
+                "time": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "height": round(h - datum, 2),
+                "type": kind,
+            }
+        )
+    if not tides:
+        return None
+    return {
+        "tides": tides,
+        "source": "open-meteo",
+        "stationName": station_name,
+        "stationDistance": distance,
+        "regime": regime,
+        "maxRange": max_range,
+        "usingConstants": False,
+    }
 
 
 def _get_tf_station(station_name=None):
@@ -965,55 +1265,62 @@ def _scrape_tide_forecast(station_name):
         with urllib.request.urlopen(req, timeout=20, context=ssl_ctx) as resp:
             html = resp.read().decode()
         
-        # Parse "High Tide|Low Tide ... HH:MM AM/PM ... height m"
-        pattern = r'(High Tide|Low Tide).*?(\d+:\d+\s*(?:AM|PM)).*?([\d.-]+)\s*m'
-        matches = re.findall(pattern, html, re.DOTALL)
-        
-        if not matches:
-            print(f"Tide forecast: no matches found for {station_name}")
-            return None, None
-        
-        # Build tide entries assuming times are in +07 (Vietnam time)
+        # tide-forecast.com renders one <tr> per tide:
+        #   <td>High Tide</td><td><b> 2:39 AM</b><span>(Fri 18 December)</span></td>
+        #   <td ...><b ...>1.12 m</b>...
+        # The previous regex let "High Tide" span across rows, so the following
+        # low tide was mislabeled as high. Parse each row on its own instead.
+        month_names = {
+            "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+        }
+        year_match = re.search(
+            r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+\d{1,2}\s+[A-Za-z]+\s+(\d{4})",
+            html,
+        )
+        year = int(year_match.group(1)) if year_match else now.year
+
+        row_pattern = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL)
         tides = []
-        prev_time = None
-        
-        for m_type, time_str, height_str in matches:
-            height = float(height_str)
-            time_match = re.match(r'(\d+):(\d+)\s*(AM|PM)', time_str)
-            if not time_match:
+        for row in row_pattern.findall(html):
+            m_type = re.search(r">\s*(High|Low) Tide\s*<", row)
+            m_time = re.search(r"<b>\s*(\d{1,2}):(\d{2})\s*(AM|PM)\s*</b>", row, re.IGNORECASE)
+            m_date = re.search(r"\((\w{3})\s+(\d{1,2})\s+(\w+)\)", row)
+            m_height = re.search(r">\s*([\d.]+)\s*m\s*<", row)
+            if not (m_type and m_time and m_date and m_height):
                 continue
-            hour = int(time_match.group(1))
-            minute = int(time_match.group(2))
-            ampm = time_match.group(3)
-            
-            if ampm == 'PM' and hour != 12:
+
+            hour = int(m_time.group(1))
+            minute = int(m_time.group(2))
+            ampm = m_time.group(3).upper()
+            if ampm == "PM" and hour != 12:
                 hour += 12
-            elif ampm == 'AM' and hour == 12:
+            elif ampm == "AM" and hour == 12:
                 hour = 0
-            
-            # We need a date. Use current UTC date as starting point,
-            # then advance date if time wraps around
-            if prev_time is None:
-                base_date = now.date()
-            else:
-                base_date = prev_time.date()
-            
-            local_time = dt_mod.datetime(base_date.year, base_date.month, base_date.day, hour, minute)
-            
-            # If this time is before previous, advance one day
-            if prev_time is not None and local_time <= prev_time:
-                local_time += dt_mod.timedelta(days=1)
-            
-            # Convert from +07 to UTC
+
+            month = month_names.get(m_date.group(3)[:3].lower())
+            if not month:
+                continue
+            local_time = dt_mod.datetime(year, month, int(m_date.group(2)), hour, minute)
+            # Handle December entries on a January page (and vice versa).
+            if local_time.month < now.month - 6:
+                local_time = local_time.replace(year=year + 1)
+            elif local_time.month > now.month + 6:
+                local_time = local_time.replace(year=year - 1)
+
+            # Page states "Time (+07)"; convert to UTC.
             utc_time = local_time - dt_mod.timedelta(hours=7)
-            prev_time = local_time
-            
             tides.append({
-                "time": utc_time.isoformat() + "Z",
-                "height": height,
-                "type": "high" if m_type == "High Tide" else "low",
+                "time": utc_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "height": float(m_height.group(1)),
+                "type": "high" if m_type.group(1) == "High" else "low",
             })
-        
+
+        if not tides:
+            print(f"Tide forecast: no rows parsed for {station_name}")
+            return None, None
+
+        tides.sort(key=lambda t: t["time"])
         _tf_cache[url] = (now, tides)
         return tides, tf_name
         
@@ -1105,50 +1412,59 @@ def _scrape_cauca_tide(station_name):
         local_time = dt_mod.datetime(d.year, d.month, d.day, hour, minute)
         utc_time = local_time - dt_mod.timedelta(hours=7)
         
-        # Determine type: even index = high, odd = low (typical semi-diurnal)
-        t_type = "high" if i % 2 == 0 else "low"
-        
         tides.append({
             "time": utc_time.isoformat() + "Z",
             "height": height,
-            "type": t_type,
         })
     
+    # Extrema alternate by definition (high, low, high, low...). The old code
+    # assumed the first row of the page is always a high, which is not true.
+    if tides:
+        first_type = "high" if len(tides) < 2 or tides[0]["height"] >= tides[1]["height"] else "low"
+        for i, t in enumerate(tides):
+            t["type"] = first_type if i % 2 == 0 else ("low" if first_type == "high" else "high")
+
     if tides:
         _tf_cache[url] = (now, tides)
         return tides, station_name
-    
+
     return None, None
 
 
 def _get_real_tide_data(lat, lon, station_override=None):
-    """Primary: cau-ca.com. Fallback: tide-forecast.com.
-    Returns (tides_list, station_name, distance_km) or (None, None, None)."""
-    
+    """Scraped fallback tide data.
+    Returns (tides_list, station_name, distance_km, source) or four Nones."""
     station_name = station_override
     distance = 0
-    
     if not station_name:
         station_name, distance = _get_nearest_tf_station(lat, lon)
-    
     if not station_name:
-        return None, None, None
-    
-    # Try cau-ca.com first
-    tides, actual_name = _scrape_cauca_tide(station_name)
+        return None, None, None, None
+
+    # tide-forecast.com first: its HTML rows are parsed per-row and verified.
+    tf_name, tf_info = _get_tf_station(station_name)
+    if tf_info is None:
+        tf_name, nearest_dist = _get_nearest_tf_station(lat, lon)
+        if tf_name is not None and distance in (0, None):
+            distance = nearest_dist
+    if tf_name:
+        tides, actual_name = _scrape_tide_forecast(tf_name)
+        if tides:
+            return tides, actual_name, distance, "tide-forecast.com"
+
+    # cau-ca.com (Vietnamese tide tables) is blocked from some networks, so it
+    # is only used after tide-forecast.com.
+    cauca_name = station_override or station_name
+    tides, actual_name = _scrape_cauca_tide(cauca_name)
     if tides:
-        return tides, actual_name, distance
-    
-    # Fallback to tide-forecast.com
-    tides, actual_name = _scrape_tide_forecast(station_name)
-    if tides:
-        return tides, actual_name, distance
-    
-    return None, None, None
+        return tides, actual_name, distance, "cau-ca.com"
+
+    return None, None, None, None
 
 
 def handle_api_tide_logic(path):
-    """Fetch tide extremes from cau-ca.com (primary) or tide-forecast.com (fallback).
+    """Tide extremes: Open-Meteo Marine model first, then scraped tables,
+    then an explicitly-labelled harmonic estimate.
     Returns { tides: [...], source: ..., ... }
     """
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
@@ -1159,101 +1475,140 @@ def handle_api_tide_logic(path):
 
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("Invalid coordinates")
-    days = min(days, 7)
+    days = max(1, min(days, 7))
 
-    # Use harmonic estimation
-    result = _harmonic_fallback(lat, lon, days, station_override)
+    qlat, qlon, station_name, distance, regime, max_range = _resolve_tide_location(
+        lat, lon, station_override
+    )
+
+    # 1) Open-Meteo Marine (Copernicus sea-level model) — real data.
+    result = _openmeteo_tide_result(
+        qlat, qlon, days, station_name, distance, regime, max_range
+    )
     if result and result.get("tides"):
         return result
-    return {"tides": [], "source": "none"}  
+
+    # 2) Scraped tide tables (tide-forecast.com, then cau-ca.com).
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    start = now - dt_mod.timedelta(hours=12)
+    end = now + dt_mod.timedelta(hours=days * 24)
+    scraped, actual_name, scraped_dist, source = _get_real_tide_data(
+        qlat, qlon, station_name or station_override
+    )
+    if scraped:
+        tides = []
+        for t in scraped:
+            try:
+                ts = dt_mod.datetime.fromisoformat(t["time"].replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if start <= ts <= end:
+                tides.append(t)
+        tides.sort(key=lambda x: x["time"])
+        if tides:
+            return {
+                "tides": tides,
+                "source": source,
+                "stationName": actual_name or station_name,
+                "stationDistance": scraped_dist if scraped_dist is not None else distance,
+                "regime": regime,
+                "maxRange": max_range,
+                "usingConstants": False,
+            }
+
+    # 3) Last resort: simplified harmonic estimate (clearly labelled as such).
+    resolved = {
+        "name": station_name,
+        "lat": qlat,
+        "lon": qlon,
+        "regime": regime,
+        "maxRange": max_range,
+        "stationDistance": distance,
+    }
+    result = _harmonic_fallback(qlat, qlon, days, station_override, resolved)
+    if result and result.get("tides"):
+        return result
+    return {"tides": [], "source": "none"}
 
 
-def _harmonic_fallback(lat, lon, days, station_override=None):
-    """Approximate harmonic tide prediction for when scraping fails.
-    Uses simplified diurnal/semidiurnal/mixed model based on nearest station's regime."""
-    
-    # Find nearest station for regime info
-    best = None
-    best_dist = float("inf")
-    for st in VN_TIDE_STATIONS:
-        d = haversine(lat, lon, st["lat"], st["lon"])
-        if d < best_dist:
-            best_dist = d
-            best = st
-    
-    if not best or best_dist > 300:
-        return {"tides": [], "source": "none"}
-    
-    regime = best["regime"]
-    max_range = best["maxRange"]
-    
-    now = dt_mod.datetime.utcnow()
-    ref_new_moon = dt_mod.datetime(2000, 1, 6, 18, 14)
+def _harmonic_fallback(lat, lon, days, station_override=None, resolved=None):
+    """Approximate harmonic tide estimate used only when every real source fails.
+
+    M2/S2/K1/O1 are approximated from the Moon's phase and approximate lunar
+    transit time. `maxRange` is the peak-to-trough spring range, so constituent
+    amplitudes sum to maxRange/2 (the old code summed to maxRange and doubled
+    every height range)."""
+    station = None
+    station_dist = None
+    regime = None
+    max_range = None
+    if resolved:
+        regime = resolved.get("regime")
+        max_range = resolved.get("maxRange")
+        station = resolved
+        station_dist = resolved.get("stationDistance")
+    if not regime or not max_range:
+        nearest, dist = _get_nearest_vn_station(lat, lon, 300)
+        if not nearest:
+            return {"tides": [], "source": "none"}
+        station = nearest
+        station_dist = dist
+        regime = nearest["regime"]
+        max_range = nearest["maxRange"]
+
+    now = dt_mod.datetime.now(dt_mod.timezone.utc)
+    ref_new_moon = dt_mod.datetime(2000, 1, 6, 18, 14, tzinfo=dt_mod.timezone.utc)
     moon_age_days = ((now - ref_new_moon).total_seconds() / 86400) % 29.530588853
     moon_phase = moon_age_days / 29.530588853
-    lunar_offset = moon_phase * 24
-    spring_factor = 0.75 + 0.25 * math.cos(4 * math.pi * moon_phase)
-    
+    # Approximate local solar hour of lunar transit: new moon transits ~noon,
+    # and the transit advances ~50 min per day.
+    transit_hour = (12.0 + 24.0 * moon_age_days / 29.530588853) % 24.0
+    spring_factor = 0.78 + 0.22 * math.cos(4 * math.pi * moon_phase)
+    lon_offset_h = lon / 15.0
+    half_range = max_range / 2.0
+
     step_h = 0.25
-    total_h = days * 24 + 12
-    points = []
-    
+    total_h = days * 24 + 24
+    series = []
     for i in range(int(total_h / step_h) + 1):
-        t = i * step_h - 6
+        offset_h = i * step_h - 12
+        target = now + dt_mod.timedelta(hours=offset_h)
+        local_h = (target.hour + target.minute / 60 + target.second / 3600 + lon_offset_h) % 24
+        m2 = math.cos(2 * math.pi * (local_h - transit_hour) / 12.4206)
+        s2 = math.cos(2 * math.pi * (local_h - 12.0) / 12.0)
+        diurnal = math.cos(2 * math.pi * (local_h - transit_hour) / 24.84)
         if regime == "diurnal":
-            h = (max_range * 0.55 * math.cos(((t - lunar_offset) / 23.93447) * 2 * math.pi) +
-                 max_range * 0.45 * math.cos(((t - lunar_offset - 3) / 25.81934) * 2 * math.pi))
+            h = half_range * (0.8 * diurnal + 0.2 * m2)
         elif regime == "semidiurnal":
-            h = (max_range * 0.65 * math.cos(((t - lunar_offset) / 12.4206012) * 2 * math.pi) +
-                 max_range * 0.35 * math.cos(((t - 12) / 12) * 2 * math.pi))
+            h = half_range * (0.75 * m2 + 0.25 * s2)
         else:
-            semi = (max_range * 0.35 * math.cos(((t - lunar_offset) / 12.4206012) * 2 * math.pi) +
-                    max_range * 0.20 * math.cos(((t - 12) / 12) * 2 * math.pi))
-            diur = (max_range * 0.25 * math.cos(((t - lunar_offset) / 23.93447) * 2 * math.pi) +
-                    max_range * 0.20 * math.cos(((t - lunar_offset - 3) / 25.81934) * 2 * math.pi))
-            h = semi + diur
-        h *= spring_factor
-        points.append((t, h))
-    
-    max_h = max(abs(p[1]) for p in points) if points else 1
-    dyn_threshold = max_h * 0.05
+            h = half_range * (0.35 * m2 + 0.2 * s2 + 0.45 * diurnal)
+        series.append((target, h * spring_factor))
+
+    extrema = _significant_extrema(_hourly_extrema(series))
     tides = []
-    for i in range(1, len(points) - 1):
-        _, p_prev = points[i - 1]
-        t_curr, p_curr = points[i]
-        _, p_next = points[i + 1]
-        if p_curr > p_prev and p_curr > p_next and p_curr > dyn_threshold:
-            tide_time = now + dt_mod.timedelta(hours=t_curr)
-            tides.append({"time": tide_time.isoformat() + "Z", "height": round(p_curr, 2), "type": "high"})
-        elif p_curr < p_prev and p_curr < p_next and p_curr < -dyn_threshold:
-            tide_time = now + dt_mod.timedelta(hours=t_curr)
-            tides.append({"time": tide_time.isoformat() + "Z", "height": round(p_curr, 2), "type": "low"})
-    
-    tides.sort(key=lambda x: x["time"])
-    filtered = []
-    for tide in tides:
-        if not filtered:
-            filtered.append(tide)
-            continue
-        lt = dt_mod.datetime.fromisoformat(filtered[-1]["time"].replace("Z", "+00:00"))
-        ct = dt_mod.datetime.fromisoformat(tide["time"].replace("Z", "+00:00"))
-        if abs((ct - lt).total_seconds()) > 2.5 * 3600:
-            filtered.append(tide)
-    
-    # Normalize
-    if filtered:
-        all_h = [t["height"] for t in filtered]
-        mn = min(all_h)
+    for t, h, kind in extrema:
+        tides.append(
+            {
+                "time": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "height": round(h, 2),
+                "type": kind,
+            }
+        )
+
+    # Normalize heights to be non-negative (approx. chart datum).
+    if tides:
+        mn = min(t["height"] for t in tides)
         if mn < 0:
             shift = abs(mn) + 0.05
-            for t in filtered:
+            for t in tides:
                 t["height"] = round(t["height"] + shift, 2)
-    
+
     return {
-        "tides": filtered,
+        "tides": tides,
         "source": "harmonic (estimated)",
-        "stationName": best["name"] if best else None,
-        "stationDistance": round(best_dist),
+        "stationName": (station or {}).get("name") if isinstance(station, dict) else None,
+        "stationDistance": round(station_dist) if station_dist is not None else None,
         "regime": regime,
         "maxRange": max_range,
         "usingConstants": False,
@@ -1431,11 +1786,71 @@ def handle_api_accuweather_current(path):
         return {"error": f"AccuWeather request failed: {str(e)}"}
 
 
+def _windy_normalize(data):
+    """Windy's point-forecast v2 models expose cloud layers (lclouds/mclouds/hclouds)
+    but NOT a total-cloud parameter. Synthesize `clouds-surface` from the layers so
+    the client can keep using one field.
+
+    Uses the standard random-overlap combination:
+        total = 1 - (1 - low)(1 - mid)(1 - high)
+    """
+    if not isinstance(data, dict) or "error" in data:
+        return data
+    if "clouds-surface" in data:
+        return data
+
+    lows = data.get("lclouds-surface")
+    mids = data.get("mclouds-surface")
+    highs = data.get("hclouds-surface")
+    if not (lows or mids or highs):
+        return data
+
+    n = len(data.get("ts", []))
+
+    def _at(arr, i):
+        if not arr or i >= len(arr) or arr[i] is None:
+            return 0.0
+        return max(0.0, min(100.0, float(arr[i])))
+
+    total = []
+    for i in range(n):
+        l, m, h = _at(lows, i), _at(mids, i), _at(highs, i)
+        combined = 100.0 * (1 - (1 - l / 100.0) * (1 - m / 100.0) * (1 - h / 100.0))
+        total.append(int(round(combined)))
+    data["clouds-surface"] = total
+
+    # Wind: the API returns u/v components (m/s), not a scalar speed.
+    us = data.get("wind_u-surface")
+    vs = data.get("wind_v-surface")
+    if (us or vs) and "wind-surface" not in data:
+        wind = []
+        for i in range(n):
+            u = us[i] if us and i < len(us) and us[i] is not None else 0.0
+            v = vs[i] if vs and i < len(vs) and vs[i] is not None else 0.0
+            wind.append(math.hypot(u, v))
+        data["wind-surface"] = wind
+
+    # Precipitation: API returns metres accumulated over the past 3h -> mm.
+    p = data.get("past3hprecip-surface")
+    if p and "precip-surface" not in data:
+        data["precip-surface"] = [None if x is None else round(float(x) * 1000.0, 2) for x in p]
+    cp = data.get("past3hconvprecip-surface")
+    if cp and "convPrecip-surface" not in data:
+        data["convPrecip-surface"] = [None if x is None else round(float(x) * 1000.0, 2) for x in cp]
+
+    return data
+
+
 def handle_api_windy_forecast(path):
-    """Proxy Windy.com Point Forecast API (ECMWF/GFS/ICON). Set WINDY_KEY env var."""
+    """Proxy Windy.com Point Forecast API (ICON/GFS). Set WINDY_KEY env var.
+
+    NOTE: Windy's Point Forecast v2 does NOT offer ECMWF and does NOT accept the
+    parameters 'clouds' or 'cclouds'. The allowed model list is
+    icon/gfs/iconEu/arome/... — requesting 'ecmwf' returns HTTP 400.
+    """
     lat, lon = _get_lat_lon_from_path(path)
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
-    model = qs.get("model", ["ecmwf"])[0]
+    model = qs.get("model", [os.environ.get("WINDY_MODEL", "icon")])[0]
 
     key = os.environ.get("WINDY_KEY", "") or os.environ.get("WINDY_API_KEY", "")
     if not key:
@@ -1446,9 +1861,10 @@ def handle_api_windy_forecast(path):
         "lat": lat,
         "lon": lon,
         "model": model,
+        # Only parameters accepted by the global ICON/GFS models.
         "parameters": [
-            "temp", "wind", "windGust", "rh", "dewpoint",
-            "clouds", "lclouds", "mclouds", "hclouds", "cclouds", "precip"
+            "temp", "dewpoint", "rh", "wind", "windGust",
+            "precip", "convPrecip", "lclouds", "mclouds", "hclouds",
         ],
         "levels": ["surface"],
         "key": key,
@@ -1466,7 +1882,7 @@ def handle_api_windy_forecast(path):
     ssl_ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=12, context=ssl_ctx) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return _windy_normalize(json.loads(resp.read().decode("utf-8")))
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
@@ -1509,22 +1925,32 @@ def handle_api_windy_current(path):
     raw_lclouds = _get("lclouds-surface")
     raw_mclouds = _get("mclouds-surface")
     raw_hclouds = _get("hclouds-surface")
-    raw_cclouds = _get("cclouds-surface")
-
+    raw_precip = _get("precip-surface")
+    raw_conv_precip = _get("convPrecip-surface")
     temp_c = round(raw_temp - 273.15, 1) if raw_temp is not None else None
     wind_kph = round(raw_wind * 3.6) if raw_wind is not None else None
     dew_c = round(raw_dew - 273.15, 1) if raw_dew is not None else None
 
+    # `clouds-surface` is synthesized by _windy_normalize from the layers, but
+    # compute it here too as a fallback in case this handler is called directly.
+    cloud_cover = raw_clouds
+    if cloud_cover is None and (raw_lclouds is not None or raw_mclouds is not None or raw_hclouds is not None):
+        layers = [(x or 0.0) for x in (raw_lclouds, raw_mclouds, raw_hclouds)]
+        cloud_cover = 100.0 * (1 - (1 - layers[0] / 100.0) * (1 - layers[1] / 100.0) * (1 - layers[2] / 100.0))
+
     return {
-        "cloudCover": int(round(raw_clouds)) if raw_clouds is not None else None,
+        "cloudCover": int(round(cloud_cover)) if cloud_cover is not None else None,
         "cloudCoverLow": int(round(raw_lclouds)) if raw_lclouds is not None else None,
         "cloudCoverMid": int(round(raw_mclouds)) if raw_mclouds is not None else None,
         "cloudCoverHigh": int(round(raw_hclouds)) if raw_hclouds is not None else None,
-        "convectiveClouds": int(round(raw_cclouds)) if raw_cclouds is not None else None,
+        "convectivePrecip": round(float(raw_conv_precip), 2) if raw_conv_precip is not None else None,
         "temperature": temp_c,
         "humidity": int(round(raw_rh)) if raw_rh is not None else None,
         "windSpeed": wind_kph,
         "dewPoint": dew_c,
+        # mm accumulated over the past 3h — used to force an overcast/rain sky
+        # when it is actively raining, regardless of the cloud product.
+        "precipitation": round(float(raw_precip), 2) if raw_precip is not None else None,
         "visibility": None,
     }
 

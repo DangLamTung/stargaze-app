@@ -5,9 +5,18 @@
  * - iOS Safari specific webkitCompassHeading (true north)
  * - AbsoluteOrientationSensor API (Sensor API spec)
  * - Mock/Simulated orientation events for testing on non-mobile devices
+ * - Per-device axis mapping learnt from the guided up/down/left/right alignment
  */
 
 import { emit } from '../events.js';
+import {
+  angleDelta,
+  applyCalibrationProfile,
+  clearStoredProfile,
+  loadStoredProfile,
+  saveStoredProfile,
+  wrap360,
+} from './orientation-calibration.js';
 
 let adapterInstance = null;
 
@@ -22,6 +31,12 @@ export class DeviceOrientationAdapter {
     this.sensorType = 'none';
     this.listeners = new Set();
     this.absSensor = null;
+
+    // Latest raw channel snapshot ({ alpha, beta, gamma, source, absolute }).
+    // Normalized to the W3C convention so one mapping covers every sensor source.
+    this.rawChannels = { alpha: null, beta: null, gamma: null, source: 'none', absolute: false };
+    // Measured per-device axis mapping (null = built-in heuristic).
+    this.calibration = loadStoredProfile();
 
     // Simulation / Mock state
     this.isMocking = false;
@@ -41,10 +56,7 @@ export class DeviceOrientationAdapter {
 
   // --- Helper Math ---
   static angleDelta(a, b) {
-    let d = (((a % 360) + 360) % 360) - (((b % 360) + 360) % 360);
-    if (d > 180) d -= 360;
-    if (d < -180) d += 360;
-    return d;
+    return angleDelta(a, b);
   }
 
   static quatToHdg(q) {
@@ -90,6 +102,8 @@ export class DeviceOrientationAdapter {
       return 'mock';
     }
 
+    if (!this.calibration) this.calibration = loadStoredProfile();
+
     // 1. Try W3C AbsoluteOrientationSensor
     if (typeof window.AbsoluteOrientationSensor !== 'undefined') {
       try {
@@ -100,12 +114,12 @@ export class DeviceOrientationAdapter {
           if (q) {
             this.isSensorReady = true;
             this.sensorType = 'absolute-sensor';
-            const rawHdg = DeviceOrientationAdapter.quatToHdg(q);
-            const rawAlt = DeviceOrientationAdapter.quatToAlt(q);
-
-            this.smoothHeading += this.lpFactor * DeviceOrientationAdapter.angleDelta(rawHdg, this.smoothHeading);
-            this.smoothAltitude += this.lpFactor * (rawAlt - this.smoothAltitude);
-            this.notifyListeners();
+            const heading = DeviceOrientationAdapter.quatToHdg(q);
+            const altitude = DeviceOrientationAdapter.quatToAlt(q);
+            this.applyChannels(
+              { alpha: heading, beta: altitude, gamma: null, source: 'absolute-sensor', absolute: true },
+              { heading, altitude, roll: null },
+            );
           }
         });
         this.absSensor.addEventListener('error', () => {
@@ -137,10 +151,40 @@ export class DeviceOrientationAdapter {
    */
   handleDeviceOrientation(event) {
     if (this.isMocking) return;
+    const channels = this.readEventChannels(event);
+    this.applyChannels(channels, this.legacyOrientation(channels));
+  }
 
-    let rawHeading = null;
+  /**
+   * Normalize a DeviceOrientation event into W3C alpha/beta/gamma channels.
+   * iOS exposes a true-north compass heading instead of alpha; convert it so the
+   * same calibration mapping applies to every phone.
+   */
+  readEventChannels(event) {
+    const hasCompass = event.webkitCompassHeading !== undefined && event.webkitCompassHeading !== null;
+    let alpha = null;
+    if (hasCompass) {
+      alpha = wrap360(360 - event.webkitCompassHeading);
+      this.sensorType = 'ios-webkit-compass';
+    } else if (event.alpha !== null && event.alpha !== undefined) {
+      alpha = wrap360(event.alpha);
+    }
+    return {
+      alpha,
+      beta: event.beta === undefined ? null : event.beta,
+      gamma: event.gamma === undefined ? null : event.gamma,
+      source: 'device-events',
+      absolute: hasCompass || event.absolute === true,
+      compass: hasCompass,
+    };
+  }
+
+  /**
+   * Built-in (uncalibrated) heading/altitude estimate. Used until the user runs
+   * the align wizard and as a fallback if a calibrated channel is missing.
+   */
+  legacyOrientation(channels) {
     let isLandscape = false;
-
     try {
       if (screen.orientation?.type) {
         isLandscape = String(screen.orientation.type).startsWith('landscape');
@@ -149,33 +193,58 @@ export class DeviceOrientationAdapter {
       // Ignored: screen orientation fallback
     }
 
-    // Check iOS specific webkitCompassHeading first (True North)
-    if (event.webkitCompassHeading !== undefined && event.webkitCompassHeading !== null) {
-      rawHeading = event.webkitCompassHeading;
-      this.sensorType = 'ios-webkit-compass';
-    } else if (event.alpha !== null && event.alpha !== undefined) {
-      rawHeading = event.alpha;
+    let heading = null;
+    if (channels.alpha !== null) {
+      // webkitCompassHeading is already a screen-relative compass heading.
       let screenAngle = 0;
-      try {
-        screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
-      } catch (e) {
-        // Ignored: fallback angle
+      if (!channels.compass) {
+        try {
+          screenAngle = screen.orientation?.angle ?? window.orientation ?? 0;
+        } catch (e) {
+          // Ignored: fallback angle
+        }
       }
-      rawHeading = (rawHeading - screenAngle + 360) % 360;
+      heading = wrap360(channels.alpha - screenAngle);
     }
 
-    if (rawHeading !== null && !isNaN(rawHeading)) {
+    const pitchAngle = isLandscape ? 90 - Math.abs(channels.gamma || 0) : 90 - (channels.beta || 0);
+    const altitude = Math.max(-90, Math.min(90, pitchAngle));
+
+    return { heading, altitude, roll: channels.gamma };
+  }
+
+  /**
+   * Smooth the incoming sample and publish it.
+   * @param {Object} channels raw channel snapshot
+   * @param {Object} fallback heading/altitude/roll from the built-in heuristic
+   */
+  applyChannels(channels, fallback) {
+    this.rawChannels = channels;
+
+    let heading = fallback.heading;
+    let altitude = fallback.altitude;
+    let roll = fallback.roll;
+
+    if (this.calibration) {
+      const mapped = applyCalibrationProfile(this.calibration, channels);
+      if (mapped) {
+        heading = mapped.heading;
+        altitude = mapped.altitude;
+        if (mapped.roll !== null) roll = mapped.roll;
+      }
+    }
+
+    if (heading !== null && !isNaN(heading)) {
       this.isSensorReady = true;
-      this.smoothHeading += this.lpFactor * DeviceOrientationAdapter.angleDelta(rawHeading, this.smoothHeading);
+      this.smoothHeading += this.lpFactor * angleDelta(heading, this.smoothHeading);
     }
 
-    // Pitch angle computation
-    const pitchAngle = isLandscape ? 90 - Math.abs(event.gamma || 0) : 90 - (event.beta || 0);
-    const clampedAlt = Math.max(-90, Math.min(90, pitchAngle));
-    this.smoothAltitude += this.lpFactor * (clampedAlt - this.smoothAltitude);
+    if (altitude !== null && !isNaN(altitude)) {
+      this.smoothAltitude += this.lpFactor * (altitude - this.smoothAltitude);
+    }
 
-    if (event.gamma !== null && event.gamma !== undefined) {
-      this.smoothRoll += this.lpFactor * ((event.gamma || 0) - this.smoothRoll);
+    if (roll !== null && !isNaN(roll)) {
+      this.smoothRoll += this.lpFactor * (roll - this.smoothRoll);
     }
 
     this.notifyListeners();
@@ -235,6 +304,53 @@ export class DeviceOrientationAdapter {
     return this.smoothRoll;
   }
 
+  /** Latest raw channel snapshot — consumed by the align wizard. */
+  getRawChannels() {
+    return { ...this.rawChannels };
+  }
+
+  getCalibration() {
+    return this.calibration;
+  }
+
+  hasCalibration() {
+    return Boolean(this.calibration);
+  }
+
+  /** True when a stored mapping is actually driving the live feed. */
+  isCalibrationActive() {
+    return Boolean(this.calibration && this.calibration.source === this.rawChannels.source);
+  }
+
+  /**
+   * Install a measured axis mapping. Values jump straight to the mapped pose so
+   * the sky does not crawl towards the corrected orientation.
+   */
+  setCalibration(profile, { persist = true } = {}) {
+    this.calibration = profile || null;
+    if (persist) {
+      if (profile) saveStoredProfile(profile);
+      else clearStoredProfile();
+    }
+    this.snapToCalibration();
+    this.notifyListeners();
+  }
+
+  clearCalibration() {
+    this.setCalibration(null);
+  }
+
+  snapToCalibration() {
+    if (!this.calibration) return;
+    const mapped = applyCalibrationProfile(this.calibration, this.rawChannels);
+    if (!mapped) return;
+    this.smoothHeading = mapped.heading;
+    this.smoothAltitude = mapped.altitude;
+    if (mapped.roll !== null) this.smoothRoll = mapped.roll;
+    // The profile already carries the absolute (or inherited) yaw reference.
+    this.headingOffset = 0;
+  }
+
   resetHeadingOffset() {
     this.headingOffset = this.smoothHeading;
   }
@@ -254,6 +370,7 @@ export class DeviceOrientationAdapter {
       roll: this.getRoll(),
       sensorType: this.sensorType,
       isMock: this.isMocking,
+      calibrated: this.isCalibrationActive(),
     };
     this.listeners.forEach(fn => fn(data));
     emit('sensor:orientation', data);

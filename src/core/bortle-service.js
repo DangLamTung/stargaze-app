@@ -41,17 +41,46 @@ export async function batchEstimateBortle(places) {
 }
 
 function estimateFallbackBortle(lat, lon) {
-  const hcmcDist = haversineKm(lat, lon, 10.7769, 106.7009);
-  const hanoiDist = haversineKm(lat, lon, 21.0285, 105.8542);
-  const minMegaDist = Math.min(hcmcDist, hanoiDist);
+  const hubs = [
+    { lat: 10.7769, lon: 106.7009, pop: 9000000 }, // HCMC
+    { lat: 21.0285, lon: 105.8542, pop: 8000000 }, // Hanoi
+    { lat: 16.0544, lon: 108.2022, pop: 1200000 }, // Da Nang
+    { lat: 20.8648, lon: 106.6835, pop: 2000000 }, // Hai Phong
+    { lat: 10.0371, lon: 105.7883, pop: 1500000 }, // Can Tho
+    { lat: 10.9574, lon: 106.8427, pop: 1000000 }, // Bien Hoa
+    { lat: 12.2388, lon: 109.1967, pop: 500000 },  // Nha Trang
+    { lat: 16.4637, lon: 107.5909, pop: 450000 },  // Hue
+    { lat: 10.3460, lon: 107.0843, pop: 500000 },  // Vung Tau
+    { lat: 11.9404, lon: 108.4583, pop: 400000 },  // Dalat
+    { lat: 12.6667, lon: 108.0500, pop: 400000 },  // Buon Ma Thuot
+  ];
 
-  if (minMegaDist < 8) return 8;
-  if (minMegaDist < 20) return 6;
-  if (minMegaDist < 40) return 5;
-  if (minMegaDist < 70) return 4;
-  if (minMegaDist < 110) return 3;
-  if (minMegaDist < 160) return 2;
-  return 1;
+  let maxBortle = 1;
+  for (const hub of hubs) {
+    const dist = haversineKm(lat, lon, hub.lat, hub.lon);
+    if (hub.pop >= 5000000) {
+      if (dist < 8) maxBortle = Math.max(maxBortle, 8);
+      else if (dist < 20) maxBortle = Math.max(maxBortle, 6);
+      else if (dist < 40) maxBortle = Math.max(maxBortle, 5);
+      else if (dist < 70) maxBortle = Math.max(maxBortle, 4);
+      else if (dist < 110) maxBortle = Math.max(maxBortle, 3);
+      else if (dist < 160) maxBortle = Math.max(maxBortle, 2);
+    } else if (hub.pop >= 1000000) {
+      if (dist < 6) maxBortle = Math.max(maxBortle, 7);
+      else if (dist < 15) maxBortle = Math.max(maxBortle, 6);
+      else if (dist < 30) maxBortle = Math.max(maxBortle, 5);
+      else if (dist < 55) maxBortle = Math.max(maxBortle, 4);
+      else if (dist < 90) maxBortle = Math.max(maxBortle, 3);
+      else if (dist < 130) maxBortle = Math.max(maxBortle, 2);
+    } else {
+      if (dist < 4) maxBortle = Math.max(maxBortle, 6);
+      else if (dist < 10) maxBortle = Math.max(maxBortle, 5);
+      else if (dist < 25) maxBortle = Math.max(maxBortle, 4);
+      else if (dist < 45) maxBortle = Math.max(maxBortle, 3);
+      else if (dist < 70) maxBortle = Math.max(maxBortle, 2);
+    }
+  }
+  return maxBortle;
 }
 
 function haversineKm(lat1, lon1, lat2, lon2) {

@@ -749,7 +749,7 @@ def handle_api_tide_curve(path):
     station_override = qs.get("station", [None])[0]
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise ValueError("Invalid coordinates")
-    days = max(1, min(days, 4))
+    days = max(1, min(days, 7))
 
     qlat, qlon, station_name, distance, regime, max_range = _resolve_tide_location(
         lat, lon, station_override

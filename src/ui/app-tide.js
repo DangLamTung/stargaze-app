@@ -16,7 +16,7 @@ let _chartLat = 0,
 
 // Latest render wins: a slow answer for an earlier place must not overwrite a newer one.
 let _renderId = 0;
-// The 4-day curve is fetched once per place/station and reused for every redraw
+// The 7-day curve is fetched once per place/station and reused for every redraw
 // (it used to be downloaded again after each drag of the chart).
 const CURVE_TTL_MS = 10 * 60 * 1000;
 const _curve = { key: '', at: 0, promise: null, points: null };
@@ -35,7 +35,7 @@ function loadCurve(lat, lon, station) {
   _curve.key = key;
   _curve.at = Date.now();
   _curve.points = null;
-  const promise = getTideCurve(lat, lon, new Date(), 4, station).then(points => {
+  const promise = getTideCurve(lat, lon, new Date(), 7, station).then(points => {
     if (_curve.promise === promise) _curve.points = points;
     return points;
   });
@@ -142,7 +142,7 @@ export async function renderTidePanel(lat, lon) {
   try {
     // Start the chart curve download alongside the high/low table instead of after it.
     loadCurve(lat, lon, station).catch(() => {});
-    const data = await getTideExtremes(lat, lon, new Date(), 3, station);
+    const data = await getTideExtremes(lat, lon, new Date(), 7, station);
     if (renderId !== _renderId) return; // a newer place was picked meanwhile
     if (!data.tides?.length) {
       sec.style.display = 'none';
@@ -393,10 +393,12 @@ function watchChartSize(wrap) {
 
 function _drawChartOnCanvas(ctx, W, H, allPoints, tides) {
   ctx.clearRect(0, 0, W, H);
-  const maxOffset = 2.5;
+  const windowH = 24;
+  const windowPts = Math.round(windowH / 0.25);
+  // Pan as far as the fetched curve allows (7 days now; was 4 days / 2.5).
+  const maxOffset = Math.max(0, (allPoints.length - 1) / windowPts - 1);
   _chartState.offsetDays = Math.max(-0.5, Math.min(maxOffset, _chartState.offsetDays));
 
-  const windowH = 24;
   let startIdx = Math.round((_chartState.offsetDays * 24) / 0.25);
   startIdx = Math.max(0, Math.min(allPoints.length - windowH / 0.25 - 1, startIdx));
   const endIdx = startIdx + Math.round(windowH / 0.25);

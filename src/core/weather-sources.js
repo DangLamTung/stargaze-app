@@ -89,9 +89,9 @@ function metarCloudToPct(cloudObjects) {
 
 // ─── Source fetchers ───
 
-export async function fetchSatelliteCloud(lat, lon) {
+export async function fetchSatelliteCloud(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/satellite-cloud?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/satellite-cloud?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const data = await res.json();
     if (data.error || data.cloud_pct == null) return null;
@@ -102,11 +102,11 @@ export async function fetchSatelliteCloud(lat, lon) {
   }
 }
 
-export async function fetchMetarCurrent(lat, lon) {
+export async function fetchMetarCurrent(lat, lon, signal) {
   const station = findNearestStation(lat, lon, 50); // only use if within 50km
   if (!station) return null;
   try {
-    const res = await fetch(`/api/metar/?ids=${station.icao}`);
+    const res = await fetch(`/api/metar/?ids=${station.icao}`, { signal });
     if (!res.ok) return null;
     const data = await res.json();
     if (!data?.length) return null;
@@ -136,9 +136,9 @@ export async function fetchMetarCurrent(lat, lon) {
   }
 }
 
-export async function fetchWeatherApiCurrent(lat, lon) {
+export async function fetchWeatherApiCurrent(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/weatherapi/current?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/weatherapi/current?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const c = (await res.json()).current;
     if (!c) return null;
@@ -155,9 +155,9 @@ export async function fetchWeatherApiCurrent(lat, lon) {
   }
 }
 
-export async function fetchOwmCurrent(lat, lon) {
+export async function fetchOwmCurrent(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/owm/current?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/owm/current?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const data = await res.json();
     return {
@@ -173,10 +173,11 @@ export async function fetchOwmCurrent(lat, lon) {
   }
 }
 
-export async function fetchMetNoCurrent(lat, lon) {
+export async function fetchMetNoCurrent(lat, lon, signal) {
   try {
     const res = await fetch(`https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${lat}&lon=${lon}`, {
       headers: { 'User-Agent': 'StarGaze/1.0 github.com/stargaze' },
+      signal,
     });
     if (!res.ok) return null;
     const now = (await res.json()).properties?.timeseries?.[0];
@@ -199,10 +200,11 @@ export async function fetchMetNoCurrent(lat, lon) {
  * Fetch Met.no hourly forecast (free, no key).
  * Returns array of { time: Date, cloudCover: number } for blending with Open-Meteo.
  */
-export async function fetchMetNoForecast(lat, lon) {
+export async function fetchMetNoForecast(lat, lon, signal) {
   try {
     const res = await fetch(`https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${lat}&lon=${lon}`, {
       headers: { 'User-Agent': 'StarGaze/1.0 github.com/stargaze' },
+      signal,
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -222,9 +224,9 @@ export async function fetchMetNoForecast(lat, lon) {
  * WeatherAPI.com 3-day hourly forecast (needs API key).
  * Returns array of { time: Date, cloudCover: number }.
  */
-export async function fetchWeatherApiForecast(lat, lon) {
+export async function fetchWeatherApiForecast(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/weatherapi/forecast?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/weatherapi/forecast?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const data = await res.json();
     const result = [];
@@ -243,9 +245,9 @@ export async function fetchWeatherApiForecast(lat, lon) {
 /**
  * AccuWeather current conditions — uses backend proxy (set ACCUWEATHER_KEY env var).
  */
-export async function fetchAccuWeatherCurrent(lat, lon) {
+export async function fetchAccuWeatherCurrent(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/accuweather/current?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/accuweather/current?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const cur = await res.json();
     if (!cur || cur.error) return null;
@@ -265,9 +267,9 @@ export async function fetchAccuWeatherCurrent(lat, lon) {
 /**
  * Windy.com Point Forecast current snapshot — uses backend proxy (set WINDY_KEY env var).
  */
-export async function fetchWindyCurrent(lat, lon) {
+export async function fetchWindyCurrent(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/windy/current?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/windy/current?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const cur = await res.json();
     if (!cur || cur.error) return null;
@@ -293,9 +295,9 @@ export async function fetchWindyCurrent(lat, lon) {
  * Windy.com Point Forecast timeseries — uses backend proxy (set WINDY_KEY env var).
  * Returns array of { time: Date, cloudCover: number, cloudCoverLow?: number, cloudCoverMid?: number, cloudCoverHigh?: number, temperature?: number, windSpeed?: number, humidity?: number, dewPoint?: number, precip?: number }.
  */
-export async function fetchWindyForecast(lat, lon) {
+export async function fetchWindyForecast(lat, lon, signal) {
   try {
-    const res = await fetch(`/api/windy/forecast?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/windy/forecast?lat=${lat}&lon=${lon}`, { signal });
     if (!res.ok) return null;
     const data = await res.json();
     if (!data || data.error || !data.ts || !data['clouds-surface']) return null;

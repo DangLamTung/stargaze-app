@@ -76,6 +76,7 @@ import { renderEventsPanel, initPanelNav, syncPanelNav } from './app-events.js';
 
 let refreshTimer = null;
 let refreshIntervalMs = 5 * 60 * 1000; // default 5 min
+let _refreshBusy = false;
 
 function restartRefresh() {
   startNowRefresh(false);
@@ -1120,22 +1121,29 @@ function startNowRefresh(runChecksNow = false) {
     checkAndNotifyForecast();
   }
   refreshTimer = setInterval(async () => {
-    if (state.location && !state.loading) {
-      try {
-        const wd = await getWeatherData(
-          state.location.latitude,
-          state.location.longitude,
-          state.location.timezone || 'auto',
-          state.weatherModel,
-        );
-        state.weatherData = wd;
-        renderNowScore();
-      } catch (err) {
-        console.warn('Refresh failed:', err);
+    // Do not let a slow refresh overlap the next tick (interval is user-configurable).
+    if (_refreshBusy) return;
+    _refreshBusy = true;
+    try {
+      if (state.location && !state.loading) {
+        try {
+          const wd = await getWeatherData(
+            state.location.latitude,
+            state.location.longitude,
+            state.location.timezone || 'auto',
+            state.weatherModel,
+          );
+          state.weatherData = wd;
+          renderNowScore();
+        } catch (err) {
+          console.warn('Refresh failed:', err);
+        }
       }
+      await checkAllFavorites();
+      await checkAndNotifyForecast();
+    } finally {
+      _refreshBusy = false;
     }
-    checkAllFavorites();
-    checkAndNotifyForecast();
   }, refreshIntervalMs);
 }
 function stopNowRefresh() {
@@ -1199,8 +1207,11 @@ window._favScores = {};
 function startFavoritesWatch() {}
 function stopFavoritesWatch() {}
 
+let _favCheckRunning = false;
+
 async function checkAllFavorites() {
   // Background checks only run for users who turned notifications on
+  if (_favCheckRunning) return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
 
   const locs = [];
@@ -1212,30 +1223,48 @@ async function checkAllFavorites() {
       Math.abs(f.latitude - state.location.latitude) < 0.01 &&
       Math.abs(f.longitude - state.location.longitude) < 0.01;
     // The current location is reported by checkAndNotifyForecast()
-    locs.push({ name: f.name, lat: f.latitude, lon: f.longitude, notify: !isCurrent });
+    locs.push({ name: f.name, lat: f.latitude, lon: f.longitude, notify: !isCurrent, current: !!isCurrent });
   }
   if (!locs.length) return;
 
-  // Fetch all favourites in parallel (was one after another).
-  await Promise.all(
-    locs.map(async loc => {
-      try {
-        const [wd, bortle] = await Promise.all([
-          getWeatherData(loc.lat, loc.lon, 'auto', state.weatherModel),
-          estimateBortleClass(loc.lat, loc.lon).catch(() => 7),
-        ]);
-        const scores = calculateAllScores(wd, bortle, wd.current?.cloudCover ?? null);
-        // Feeds the score badge on each favourite card (was never filled in).
-        if (scores[0]) window._favScores[loc.name] = { score: scores[0].score };
-        if (loc.notify) {
-          sendNotification('📍 ' + loc.name, buildForecastBody(scores), 'loc-' + loc.name.replace(/\s/g, '-'));
+  _favCheckRunning = true;
+  try {
+    const currentWeather = state.weatherData;
+    const currentBortle = state.bortleClass;
+    let next = 0;
+    const worker = async () => {
+      while (next < locs.length) {
+        const loc = locs[next++];
+        try {
+          let wd, bortle;
+          if (loc.current && currentWeather) {
+            // Reuse the data already fetched for the selected place.
+            wd = currentWeather;
+            bortle = currentBortle ?? 7;
+          } else {
+            [wd, bortle] = await Promise.all([
+              getWeatherData(loc.lat, loc.lon, 'auto', state.weatherModel),
+              estimateBortleClass(loc.lat, loc.lon).catch(() => 7),
+            ]);
+          }
+          const scores = calculateAllScores(wd, bortle, wd.current?.cloudCover ?? null);
+          // Feeds the score badge on each favourite card (was never filled in).
+          if (scores[0]) window._favScores[loc.name] = { score: scores[0].score };
+          if (loc.notify) {
+            sendNotification('📍 ' + loc.name, buildForecastBody(scores), 'loc-' + loc.name.replace(/\s/g, '-'));
+          }
+        } catch (e) {
+          console.warn('Check failed for ' + loc.name + ':', e);
         }
-      } catch (e) {
-        console.warn('Check failed for ' + loc.name + ':', e);
       }
-    }),
-  );
-  renderFavoritesList();
+    };
+    // Cap concurrency so a long favourites list cannot flood all weather APIs.
+    const concurrency = Math.min(3, locs.length);
+    await Promise.all(Array.from({ length: concurrency }, worker));
+    renderFavoritesList();
+  } finally {
+    _favCheckRunning = false;
+  }
 }
 
 function sendNotification(title, body, tag) {

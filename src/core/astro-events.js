@@ -155,7 +155,7 @@ function meteorEvents(A, from, until, lat) {
 function moonPhaseEvents(A, from, until) {
   const out = [];
   let q = A.SearchMoonQuarter(A.MakeTime(from));
-  const limit = Math.min(until.getTime(), from.getTime() + 62 * DAY_MS);
+  const limit = until.getTime();
   while (q && q.time.date.getTime() <= limit) {
     if (q.quarter === 0 || q.quarter === 2) {
       const isNew = q.quarter === 0;
@@ -275,7 +275,7 @@ function planetEvents(A, from, until) {
   }
   for (const name of INNER_PLANETS) {
     let t = t0;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 24; i++) {
       const ev = A.SearchMaxElongation(A.Body[name], t);
       if (!ev || ev.time.date > until) break;
       const evening = ev.visibility === 'evening';

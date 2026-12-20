@@ -225,6 +225,7 @@ def _tile(self):
         data = handle_api_tile_logic(self.path)
         self.send_response(200)
         self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "public, max-age=86400")
         self.end_headers()
@@ -238,6 +239,7 @@ def _tile_proxy(self):
         data = handle_api_tile_proxy_logic(self.path)
         self.send_response(200)
         self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(data)
@@ -275,6 +277,7 @@ def _ar_redirect(self):
         query = self.path[self.path.index("?"):]
     self.send_response(302)
     self.send_header("Location", "/ar.html" + query)
+    self.send_header("Content-Length", "0")
     self.send_header("Access-Control-Allow-Origin", "*")
     self.end_headers()
 

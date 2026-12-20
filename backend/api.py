@@ -5,6 +5,7 @@ import json
 import math
 import os
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -987,6 +988,37 @@ OM_MARINE_URL = "https://marine-api.open-meteo.com/v1/marine"
 _om_tide_cache = BoundedCache(256)  # {(lat, lon): (fetched_at_epoch, [(utc_datetime, height_msl), ...])}
 _om_tide_ttl = 1800  # 30 min
 
+# Deduplicate concurrent fetches of the same tide point. A page load fetches
+# /api/tide and /api/tide-curve at the same time; without this both threads
+# miss the cache and call the upstream API twice (wasting a TidesAtlas credit
+# and doubling latency).
+_tide_inflight = {}
+_tide_inflight_lock = threading.Lock()
+
+
+def _dedupe_inflight(key, loader):
+    """Run `loader` once per key; concurrent callers share its result."""
+    with _tide_inflight_lock:
+        future = _tide_inflight.get(key)
+        owner = future is None
+        if owner:
+            future = concurrent.futures.Future()
+            _tide_inflight[key] = future
+    if not owner:
+        return future.result()
+    try:
+        result = loader()
+    except Exception as exc:
+        future.set_exception(exc)
+        raise
+    else:
+        future.set_result(result)
+        return result
+    finally:
+        with _tide_inflight_lock:
+            if _tide_inflight.get(key) is future:
+                _tide_inflight.pop(key, None)
+
 
 def _get_vn_station_by_name(name):
     """Find a Vietnamese tide station by exact or partial name."""
@@ -1048,42 +1080,50 @@ def _fetch_openmeteo_tide(lat, lon):
     if cached and now_ts - cached[0] < _om_tide_ttl:
         return cached[1]
 
-    params = urllib.parse.urlencode(
-        {
-            "latitude": f"{lat:.4f}",
-            "longitude": f"{lon:.4f}",
-            "hourly": "sea_level_height_msl",
-            "forecast_days": "8",
-            "past_days": "1",
-            "timezone": "GMT",
-        }
-    )
-    url = f"{OM_MARINE_URL}?{params}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read())
-    except Exception as e:
-        print(f"Open-Meteo tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
-        return None
+    def load():
+        now = time_mod.time()
+        hit = _om_tide_cache.get(key)
+        if hit and now - hit[0] < _om_tide_ttl:
+            return hit[1]
 
-    hourly = data.get("hourly") or {}
-    times = hourly.get("time") or []
-    heights = hourly.get("sea_level_height_msl") or []
-    series = []
-    for ts, h in zip(times, heights):
-        if h is None:
-            continue
+        params = urllib.parse.urlencode(
+            {
+                "latitude": f"{lat:.4f}",
+                "longitude": f"{lon:.4f}",
+                "hourly": "sea_level_height_msl",
+                "forecast_days": "8",
+                "past_days": "1",
+                "timezone": "GMT",
+            }
+        )
+        url = f"{OM_MARINE_URL}?{params}"
         try:
-            t = dt_mod.datetime.fromisoformat(ts).replace(tzinfo=dt_mod.timezone.utc)
-        except ValueError:
-            continue
-        series.append((t, float(h)))
+            req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read())
+        except Exception as e:
+            print(f"Open-Meteo tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
+            return None
 
-    if len(series) < 24:
-        return None
-    _om_tide_cache[key] = (now_ts, series)
-    return series
+        hourly = data.get("hourly") or {}
+        times = hourly.get("time") or []
+        heights = hourly.get("sea_level_height_msl") or []
+        series = []
+        for ts, h in zip(times, heights):
+            if h is None:
+                continue
+            try:
+                t = dt_mod.datetime.fromisoformat(ts).replace(tzinfo=dt_mod.timezone.utc)
+            except ValueError:
+                continue
+            series.append((t, float(h)))
+
+        if len(series) < 24:
+            return None
+        _om_tide_cache[key] = (now, series)
+        return series
+
+    return _dedupe_inflight(("openmeteo", key), load)
 
 
 # A place closer than this to a reference station is treated as coastal, and the
@@ -1297,8 +1337,8 @@ def _fetch_tidesatlas(lat, lon):
     Heights are metres above Lowest Astronomical Tide (TidesAtlas default).
     """
     global _ta_paused_until
-    key = _tidesatlas_key()
-    if not key:
+    api_key = _tidesatlas_key()
+    if not api_key:
         return None
     now_ts = time_mod.time()
     if now_ts < _ta_paused_until:
@@ -1310,61 +1350,78 @@ def _fetch_tidesatlas(lat, lon):
     if cached and now_ts - cached[0] < _ta_ttl:
         return cached[1]
 
-    params = urllib.parse.urlencode(
-        {"lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "date": start.isoformat(), "days": "9", "format": "json"}
-    )
-    req = urllib.request.Request(
-        f"{TIDESATLAS_URL}?{params}",
-        headers={"X-API-Key": key, "User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        if e.code == 429:
-            # Daily quota or rate limit: pause until the server says, at least 10 min.
-            try:
-                wait = int(e.headers.get("Retry-After") or 3600)
-            except ValueError:
-                wait = 3600
-            _ta_paused_until = now_ts + max(600, min(wait, 24 * 3600))
-        elif e.code in (401, 403):
-            _ta_paused_until = now_ts + 6 * 3600  # bad or expired key
-        elif e.code in (404, 422):
-            _ta_cache[cache_key] = (now_ts, None)  # point on land / no data
-        print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): HTTP {e.code}")
-        return None
-    except Exception as e:
-        print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
-        return None
+    def load():
+        global _ta_paused_until
+        now = time_mod.time()
+        if now < _ta_paused_until:
+            return None
+        hit = _ta_cache.get(cache_key)
+        if hit and now - hit[0] < _ta_ttl:
+            return hit[1]
 
-    extremes = []
-    for item in data.get("extremes") or []:
+        params = urllib.parse.urlencode(
+            {"lat": f"{lat:.4f}", "lon": f"{lon:.4f}", "date": start.isoformat(), "days": "9", "format": "json"}
+        )
+        req = urllib.request.Request(
+            f"{TIDESATLAS_URL}?{params}",
+            headers={"X-API-Key": api_key, "User-Agent": "StarGaze/1.0 (stargaze-app.fly.dev)"},
+        )
         try:
-            t = dt_mod.datetime.fromisoformat(str(item["datetime"]).replace("Z", "+00:00"))
-            if t.tzinfo is None:
-                t = t.replace(tzinfo=dt_mod.timezone.utc)
-            kind = item.get("type")
-            if kind not in ("high", "low"):
-                continue
-            extremes.append((t.astimezone(dt_mod.timezone.utc), float(item["height_m"]), kind))
-        except (KeyError, TypeError, ValueError):
-            continue
-    extremes.sort(key=lambda e: e[0])
-    if len(extremes) < 2:
-        _ta_cache[cache_key] = (now_ts, None)
-        return None
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                # Daily quota or rate limit: pause until the server says, at least 10 min.
+                try:
+                    wait = int(e.headers.get("Retry-After") or 3600)
+                except ValueError:
+                    wait = 3600
+                _ta_paused_until = now + max(600, min(wait, 24 * 3600))
+            elif e.code in (401, 403):
+                _ta_paused_until = now + 6 * 3600  # bad or expired key
+            elif e.code in (404, 422):
+                _ta_cache[cache_key] = (now, None)  # point on land / no data
+            elif e.code >= 500 or e.code in (408, 425):
+                _ta_paused_until = now + 300  # provider error: fall back briefly
+            print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): HTTP {e.code}")
+            return None
+        except Exception as e:
+            # Timeouts/DNS/connection errors: back off so every page load does
+            # not wait 15 s for a source that is currently unreachable.
+            _ta_paused_until = now + 300
+            print(f"TidesAtlas tide fetch failed ({lat:.3f}, {lon:.3f}): {e}")
+            return None
 
-    port = data.get("port") if isinstance(data.get("port"), dict) else {}
-    result = {
-        "extremes": extremes,
-        "port": port.get("name"),
-        "portLat": port.get("lat"),
-        "portLon": port.get("lon"),
-        "dataSource": data.get("data_source"),
-    }
-    _ta_cache[cache_key] = (now_ts, result)
-    return result
+        extremes = []
+        for item in data.get("extremes") or []:
+            try:
+                t = dt_mod.datetime.fromisoformat(str(item["datetime"]).replace("Z", "+00:00"))
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=dt_mod.timezone.utc)
+                kind = item.get("type")
+                if kind not in ("high", "low"):
+                    continue
+                extremes.append((t.astimezone(dt_mod.timezone.utc), float(item["height_m"]), kind))
+            except (KeyError, TypeError, ValueError):
+                continue
+        extremes.sort(key=lambda e: e[0])
+        if len(extremes) < 2:
+            _ta_cache[cache_key] = (now, None)
+            return None
+
+        port = data.get("port") if isinstance(data.get("port"), dict) else {}
+        result = {
+            "extremes": extremes,
+            "port": port.get("name"),
+            "portLat": port.get("lat"),
+            "portLon": port.get("lon"),
+            "dataSource": data.get("data_source"),
+            "tideSource": data.get("tide_source"),
+        }
+        _ta_cache[cache_key] = (now, result)
+        return result
+
+    return _dedupe_inflight(("tidesatlas", cache_key), load)
 
 
 def _tidesatlas_for(lat, lon, qlat, qlon, distance, station_override=None):
@@ -1393,6 +1450,7 @@ def _tidesatlas_meta(res, at_spot, lat, lon, station_name, distance):
     return {
         "source": "tidesatlas",
         "dataSource": res.get("dataSource"),
+        "tideSource": res.get("tideSource"),
         "providerStation": res.get("port"),
         "providerStationDistance": provider_distance,
         "stationName": None if at_spot else station_name,

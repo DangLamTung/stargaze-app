@@ -109,6 +109,9 @@ def _read_json_body(handler, limit):
 
 
 class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
+    # Keep-alive for the many module/asset requests (HTTP/1.1).
+    protocol_version = "HTTP/1.1"
+
     def send_header(self, keyword, value):
         if keyword.lower() == "cache-control":
             self._cache_header_sent = True
@@ -251,6 +254,7 @@ class CORSRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def end_headers(self):

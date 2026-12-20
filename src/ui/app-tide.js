@@ -196,6 +196,23 @@ export async function renderTidePanel(lat, lon) {
         src.appendChild(
           document.createTextNode((where ? ' · ' + where : '') + ' · heights above lowest astronomical tide'),
         );
+        const fes =
+          data.dataSource === 'fes2022' ||
+          data.tideSource?.model === 'FES2022' ||
+          data.tideSource?.type === 'model_point';
+        const ticon = data.dataSource === 'ticon' && !fes;
+        if (fes || ticon) {
+          src.appendChild(document.createTextNode(' · '));
+          const credit = document.createElement('a');
+          credit.href = fes
+            ? 'https://www.aviso.altimetry.fr/en/data/products/auxiliary-products/global-tide-fes.html'
+            : 'https://doi.pangaea.de/10.1594/PANGAEA.896587';
+          credit.target = '_blank';
+          credit.rel = 'noopener';
+          credit.style.color = 'inherit';
+          credit.textContent = fes ? 'FES2022 (LEGOS/NOVELTIS/CLS/AVISO+)' : 'TICON-4 (GESLA/PANGAEA)';
+          src.appendChild(credit);
+        }
       } else if (data.source === 'open-meteo')
         sourceName =
           'Open-Meteo Marine model' +

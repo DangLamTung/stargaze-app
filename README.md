@@ -46,8 +46,9 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 - Otherwise Open-Meteo Marine (`sea_level_height_msl`, Copernicus model), read at the chosen spot when it is on the coast
 - Fallback to tide-forecast.com / cau-ca.com tables, then a clearly-labelled estimate
 - Accurate high/low times with parabolic refinement; chart and table share one datum
-- Interactive 24h tide chart with drag-to-pan
+- 7-day high/low table and chart curve, with a draggable 24h chart window
 - Sea condition (mirror/calm/choppy/rough) based on wind + tide
+- Tides data credits: TidesAtlas · FES2022 (LEGOS/NOVELTIS/CLS/AVISO+) · TICON-4 (GESLA/PANGAEA)
 
 ### 🔔 Smart Notifications
 - Background weather checks for favorite locations
@@ -77,7 +78,7 @@ Find the best nights for stargazing with real-time weather data, cloud coverage 
 
 - **Frontend**: Vanilla JS (ES modules), Chart.js, Leaflet, Stellarium Web Engine (WASM), astronomy-engine
 - **Backend**: Python HTTP server, Fly.io deployment
-- **APIs**: Open-Meteo (weather, marine/tide), OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
+- **APIs**: TidesAtlas, Open-Meteo (weather, marine/tide), OpenWeatherMap, AccuWeather, cau-ca.com, tide-forecast.com
 
 ## Deploy
 

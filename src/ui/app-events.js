@@ -121,7 +121,9 @@ export async function renderEventsPanel(state) {
   wireControls();
   const reqId = ++ui.reqId;
   ui.tz = validTimeZone(state.weatherData?.timezone);
-  if (!ui.events.length) list.innerHTML = '<li class="events-empty">Calculating…</li>';
+  // Never show the previous location's events while the new ones are computed.
+  ui.events = [];
+  list.innerHTML = '<li class="events-empty">Calculating…</li>';
   try {
     const { getUpcomingEvents } = await import('../core/astro-events.js');
     // ~70 ms of maths: let the weather panels paint first

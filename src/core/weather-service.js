@@ -593,13 +593,19 @@ const WEATHER_CACHE_MAX = 30;
 const _weatherCache = new Map(); // key -> { t, promise }
 
 /** Supplementary sources only refine "now"; never let a slow one hold up the page. */
-const SUPPLEMENTARY_TIMEOUT_MS = 6000;
-function soft(promise, ms = SUPPLEMENTARY_TIMEOUT_MS) {
+const SUPPLEMENTARY_TIMEOUT_MS = 3000;
+function soft(load, ms = SUPPLEMENTARY_TIMEOUT_MS) {
+  const controller = new AbortController();
   let timer;
   return Promise.race([
-    Promise.resolve(promise).catch(() => null),
+    Promise.resolve()
+      .then(() => load(controller.signal))
+      .catch(() => null),
     new Promise(resolve => {
-      timer = setTimeout(() => resolve(null), ms);
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, ms);
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -687,18 +693,18 @@ async function fetchWeatherData(lat, lon, timezone = 'auto', model = 'ecmwf_ifs0
       airQualityRes,
     ] = await Promise.all([
       fetchWithTimeout(url, 20000),
-      soft(fetchSatelliteCloud(numLat, numLon)),
-      soft(fetchMetarCurrent(numLat, numLon)),
-      soft(fetchWeatherApiCurrent(numLat, numLon)),
-      soft(fetchOwmCurrent(numLat, numLon)),
-      soft(fetchMetNoCurrent(numLat, numLon)),
-      soft(fetchMetNoForecast(numLat, numLon)),
-      soft(fetchWeatherApiForecast(numLat, numLon)),
-      soft(fetchAccuWeatherCurrent(numLat, numLon)),
-      soft(fetchWindyCurrent(numLat, numLon)),
-      soft(fetchWindyForecast(numLat, numLon)),
-      soft(fetchWithTimeout(pressureUrl, 8000).then(r => (r.ok ? r.json() : null))),
-      soft(fetchWithTimeout(aqUrl, 8000).then(r => (r.ok ? r.json() : null))),
+      soft(signal => fetchSatelliteCloud(numLat, numLon, signal)),
+      soft(signal => fetchMetarCurrent(numLat, numLon, signal)),
+      soft(signal => fetchWeatherApiCurrent(numLat, numLon, signal)),
+      soft(signal => fetchOwmCurrent(numLat, numLon, signal)),
+      soft(signal => fetchMetNoCurrent(numLat, numLon, signal)),
+      soft(signal => fetchMetNoForecast(numLat, numLon, signal)),
+      soft(signal => fetchWeatherApiForecast(numLat, numLon, signal)),
+      soft(signal => fetchAccuWeatherCurrent(numLat, numLon, signal)),
+      soft(signal => fetchWindyCurrent(numLat, numLon, signal)),
+      soft(signal => fetchWindyForecast(numLat, numLon, signal)),
+      soft(signal => fetch(pressureUrl, { signal }).then(r => (r.ok ? r.json() : null))),
+      soft(signal => fetch(aqUrl, { signal }).then(r => (r.ok ? r.json() : null))),
     ]);
     if (!weatherRes.ok) throw new Error(`Weather API error: ${weatherRes.status}`);
     const weatherJson = await weatherRes.json();

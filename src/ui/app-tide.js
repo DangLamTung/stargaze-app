@@ -198,8 +198,19 @@ export async function renderTidePanel(lat, lon) {
       let sourceName;
       if (data.usingConstants) sourceName = 'Published harmonic constants (VN Marine Center)';
       else if (data.source === 'tidesatlas') {
-        const where =
-          data.dataSource === 'ticon' && data.providerStation
+        const ts = data.tideSource || {};
+        const modelPoint = ts.type === 'model_point';
+        // TidesAtlas can return a nearest port name even when the prediction
+        // itself is an FES2022 model point (e.g. Hòn Đỏ). Do not call that a
+        // station: show the model point and its confidence instead.
+        const where = modelPoint
+          ? (ts.model || 'FES2022') +
+            ' model point' +
+            (ts.model_cell_distance_km
+              ? ' ~' + Number(ts.model_cell_distance_km).toFixed(1) + 'km from this place'
+              : '') +
+            (ts.confidence ? ' · confidence ' + ts.confidence : '')
+          : data.dataSource === 'ticon' && data.providerStation
             ? 'station ' +
               data.providerStation +
               (data.providerStationDistance ? ' (' + data.providerStationDistance + 'km)' : '')
@@ -218,10 +229,7 @@ export async function renderTidePanel(lat, lon) {
         src.appendChild(
           document.createTextNode((where ? ' · ' + where : '') + ' · heights above lowest astronomical tide'),
         );
-        const fes =
-          data.dataSource === 'fes2022' ||
-          data.tideSource?.model === 'FES2022' ||
-          data.tideSource?.type === 'model_point';
+        const fes = data.dataSource === 'fes2022' || ts.model === 'FES2022' || modelPoint;
         const ticon = data.dataSource === 'ticon' && !fes;
         if (fes || ticon) {
           src.appendChild(document.createTextNode(' · '));

@@ -906,8 +906,16 @@ async function selectLocation(location) {
     hint.textContent = `(${location.country})`;
   }
 
+  // Tide and sky events do not depend on weather; render them immediately so
+  // a slow weather/bortle lookup cannot keep the tide panel empty.
+  Promise.resolve(renderTidePanel(location.latitude, location.longitude)).finally(syncPanelNav);
+  renderEventsPanel(state);
+
   // Phase 2: Fetch data in parallel (non-blocking for UI)
   setLoading(true);
+  const loadingGuard = setTimeout(() => {
+    if (reqId === _selectReqId) setLoading(false);
+  }, 5000);
   state.forecastDays = 7;
   state.scores14 = null;
   state.weatherData14 = null;
@@ -958,6 +966,7 @@ async function selectLocation(location) {
       showToast(`Failed to load weather: ${err.message}`, 'error');
     }
   } finally {
+    clearTimeout(loadingGuard);
     if (reqId === _selectReqId) setLoading(false);
   }
 }

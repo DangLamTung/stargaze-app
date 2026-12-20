@@ -17,7 +17,7 @@ export function estimateBortleClass(lat, lon) {
 
 async function fetchBortleClass(lat, lon) {
   try {
-    const res = await fetch(`/api/bortle?lat=${lat}&lon=${lon}`);
+    const res = await fetch(`/api/bortle?lat=${lat}&lon=${lon}`, { signal: AbortSignal.timeout(6000) });
     if (res.ok) {
       const data = await res.json();
       if (data.bortle && data.bortle !== 'Unknown') return parseInt(data.bortle, 10);
@@ -40,6 +40,7 @@ export async function batchEstimateBortle(places) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
     });
     if (res.ok) {
       const data = await res.json();

@@ -129,6 +129,26 @@ function initTideSearch() {
   });
 }
 
+function showTideMessage(lat, lon, message) {
+  const sec = document.getElementById('tide-section');
+  const tbl = document.getElementById('tide-table');
+  const src = document.getElementById('tide-source');
+  const stn = document.getElementById('tide-station');
+  const wrap = document.getElementById('tide-chart-wrap');
+  if (!sec || !tbl) return;
+  sec.style.display = '';
+  if (wrap) wrap.style.display = 'none';
+  if (src) src.textContent = '';
+  if (stn) stn.textContent = '';
+  ['tide-now-label', 'tide-next-label'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '--';
+  });
+  tbl.innerHTML = `<div style="padding:14px 0;text-align:center;font-size:12px;color:#94a3b8">${message}
+    <button type="button" id="tide-retry-btn" style="margin-left:8px;padding:3px 9px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.06);color:#e2e8f0;font-size:11px;cursor:pointer">Retry</button></div>`;
+  tbl.querySelector('#tide-retry-btn')?.addEventListener('click', () => renderTidePanel(lat, lon));
+}
+
 export async function renderTidePanel(lat, lon) {
   const sec = document.getElementById('tide-section');
   const tbl = document.getElementById('tide-table');
@@ -145,10 +165,12 @@ export async function renderTidePanel(lat, lon) {
     const data = await getTideExtremes(lat, lon, new Date(), 7, station);
     if (renderId !== _renderId) return; // a newer place was picked meanwhile
     if (!data.tides?.length) {
-      sec.style.display = 'none';
+      showTideMessage(lat, lon, 'No tide data for this location.');
       return;
     }
     sec.style.display = '';
+    const wrap = document.getElementById('tide-chart-wrap');
+    if (wrap) wrap.style.display = '';
 
     _setChartParams(lat, lon, data.tides);
     setupTideChartDrag();
@@ -231,7 +253,7 @@ export async function renderTidePanel(lat, lon) {
         : '';
     if (sel && data.stationName && !_state.tideStation) sel.value = data.stationName;
   } catch (e) {
-    if (renderId === _renderId) sec.style.display = 'none';
+    if (renderId === _renderId) showTideMessage(lat, lon, 'Tide data unavailable.');
   }
 }
 

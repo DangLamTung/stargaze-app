@@ -24,6 +24,7 @@ export const VN_TIDE_STATIONS = [
   { name: 'Thuận An (Huế)', lat: 16.55, lon: 107.63, regime: 'mixed', maxRange: 1.5 },
   { name: 'Quy Nhơn', lat: 13.77, lon: 109.25, regime: 'mixed', maxRange: 2.0 },
   { name: 'Nha Trang', lat: 12.25, lon: 109.2, regime: 'mixed', maxRange: 2.2 },
+  { name: 'Hòn Đỏ (Nha Trang)', lat: 12.2666, lon: 109.2085, regime: 'mixed', maxRange: 2.2 },
   { name: 'Cam Ranh', lat: 11.9, lon: 109.15, regime: 'mixed', maxRange: 2.0 },
   { name: 'Phan Thiết (Mũi Né)', lat: 10.93, lon: 108.1, regime: 'semidiurnal', maxRange: 2.4 },
   { name: 'Vũng Tàu', lat: 10.35, lon: 107.08, regime: 'semidiurnal', maxRange: 3.8 },

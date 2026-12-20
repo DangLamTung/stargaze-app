@@ -605,9 +605,21 @@ def handle_api_geocode_logic(path):
                         for c in r.get("address_components", []):
                             for t in c.get("types", []):
                                 comps[t] = c
+                        # Prefer the actual island/landmark name for natural features;
+                        # for a city Google has no natural_feature and this falls back
+                        # to the locality/administrative name as before.
+                        name_source = (
+                            comps.get("natural_feature")
+                            or comps.get("establishment")
+                            or comps.get("point_of_interest")
+                            or comps.get("locality")
+                            or comps.get("administrative_area_level_2")
+                            or comps.get("administrative_area_level_1")
+                            or (r.get("address_components") or [{}])[0]
+                        )
                         results.append({
                             "id": r.get("place_id", ""),
-                            "name": (comps.get("locality") or comps.get("administrative_area_level_2") or comps.get("administrative_area_level_1") or r.get("address_components", [{}])[0]).get("long_name", q),
+                            "name": name_source.get("long_name", q),
                             "country": (comps.get("country") or {}).get("long_name", ""),
                             "countryCode": (comps.get("country") or {}).get("short_name", "").upper(),
                             "admin1": (comps.get("administrative_area_level_1") or {}).get("long_name", ""),
@@ -966,6 +978,7 @@ VN_TIDE_STATIONS = [
     {"name": "Thuận An (Huế)", "lat": 16.55, "lon": 107.63, "regime": "mixed", "maxRange": 1.5},
     {"name": "Quy Nhơn", "lat": 13.77, "lon": 109.25, "regime": "mixed", "maxRange": 2.0},
     {"name": "Nha Trang", "lat": 12.25, "lon": 109.20, "regime": "mixed", "maxRange": 2.2},
+    {"name": "Hòn Đỏ (Nha Trang)", "lat": 12.2666, "lon": 109.2085, "regime": "mixed", "maxRange": 2.2},
     {"name": "Cam Ranh", "lat": 11.90, "lon": 109.15, "regime": "mixed", "maxRange": 2.0},
     {"name": "Phan Thiết (Mũi Né)", "lat": 10.93, "lon": 108.10, "regime": "semidiurnal", "maxRange": 2.4},
     {"name": "Vũng Tàu", "lat": 10.35, "lon": 107.08, "regime": "semidiurnal", "maxRange": 3.8},
@@ -1986,7 +1999,10 @@ def handle_api_tide_search_logic(path):
 
     ssl_ctx = ssl.create_default_context()
     try:
-        url = f"https://photon.komoot.io/api/?q={urllib.parse.quote(query)}&limit={count}"
+        # Fetch extra candidates then rank exact names first; Photon's raw
+        # relevance otherwise lets unrelated places outrank "Hòn Đỏ".
+        limit = min(count * 3, 30)
+        url = f"https://photon.komoot.io/api/?q={urllib.parse.quote(query)}&limit={limit}"
         req = urllib.request.Request(url, headers={"User-Agent": "StarGaze/1.0"})
         with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
             data = json.loads(resp.read())
@@ -2010,8 +2026,24 @@ def handle_api_tide_search_logic(path):
                 "maxRange": regime_info.get("maxRange") if regime_info else None,
             })
 
-        results.sort(key=lambda r: (not r["coastal"], r["name"]))
-        return results
+        query_norm = _strip_vn_accents(query.strip().lower())
+
+        def relevance(r):
+            name = _strip_vn_accents(str(r.get("name") or "").lower())
+            if name == query_norm:
+                match = 0
+            elif name.startswith(query_norm):
+                match = 1
+            elif query_norm in name:
+                match = 2
+            else:
+                match = 3
+            country = str(r.get("country") or "").lower()
+            vn_first = 0 if country in ("việt nam", "vietnam") else 1
+            return (match, vn_first, not r["coastal"], name)
+
+        results.sort(key=relevance)
+        return results[:count]
     except Exception as e:
         print(f"Tide search error: {e}")
         return []
